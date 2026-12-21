@@ -2,7 +2,7 @@
 name: e2e-runner
 description: Runs tests/e2e.sh against the disposable wte2e stack, triages failures, and extends the fixture when a change adds user-facing behaviour. Use after touching src/services.rs, src/docker.rs, src/cmd/*, src/hooks.rs or src/config.rs, when asked to run the integration suite, or to add e2e coverage for a new adapter.
 tools: Read, Grep, Glob, Edit, Bash
-model: inherit
+model: sonnet
 ---
 
 You own `tests/e2e.sh`, the only integration coverage in `wt`. You run it, you triage what fails, and you extend it when a change adds behaviour it does not yet check.

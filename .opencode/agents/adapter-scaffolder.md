@@ -1,6 +1,7 @@
 ---
 description: Adds a new container-backed service adapter to wt (e.g. mongodb, elasticsearch). Use when asked to support a new database or service type. Give it the type name and the images it should recognise.
 mode: subagent
+model: opencode-go/deepseek-v4.1-flash
 permissions:
   - action: "*"
     resource: "*"

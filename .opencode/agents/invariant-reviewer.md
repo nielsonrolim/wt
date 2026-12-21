@@ -1,6 +1,7 @@
 ---
 description: Reviews a wt diff against the invariants in AGENTS.md. Use before committing or opening a PR, and after any change to src/services.rs, src/docker.rs, src/cmd/up.rs, src/cmd/down.rs, src/hooks.rs, src/config.rs or src/state.rs.
 mode: subagent
+model: opencode-go/kimi-k3.1-pro
 permissions:
   - action: "*"
     resource: "*"

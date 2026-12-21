@@ -1,6 +1,7 @@
 ---
 description: Runs tests/e2e.sh against the disposable wte2e stack, triages failures, and extends the fixture when a change adds user-facing behaviour. Use after touching src/services.rs, src/docker.rs, src/cmd/*, src/hooks.rs or src/config.rs, when asked to run the integration suite, or to add e2e coverage for a new adapter.
 mode: subagent
+model: opencode-go/deepseek-v4.1-flash
 permissions:
   - action: "*"
     resource: "*"

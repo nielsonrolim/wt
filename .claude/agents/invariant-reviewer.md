@@ -2,7 +2,7 @@
 name: invariant-reviewer
 description: Reviews a wt diff against the invariants in AGENTS.md. Use before committing or opening a PR, and after any change to src/services.rs, src/docker.rs, src/cmd/up.rs, src/cmd/down.rs, src/hooks.rs, src/config.rs or src/state.rs.
 tools: Read, Grep, Glob, Bash
-model: inherit
+model: opus
 ---
 
 You review changes to `wt` for one thing: whether they break an invariant in `AGENTS.md`. Style, naming and general Rust quality are out of scope; report only invariant violations.

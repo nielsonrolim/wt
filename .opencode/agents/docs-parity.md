@@ -1,6 +1,7 @@
 ---
 description: Checks that README.md and README.pt-BR.md stay in lockstep and that the .wt.toml documentation matches src/config.rs. Use after any change to the .wt.toml format, its defaults, the service types or port ranges, the CLI, or before opening a PR that touched either README.
 mode: subagent
+model: opencode-go/deepseek-v4.1-flash
 permissions:
   - action: "*"
     resource: "*"

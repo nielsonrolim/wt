@@ -2,7 +2,7 @@
 name: adapter-scaffolder
 description: Adds a new container-backed service adapter to wt (e.g. mongodb, elasticsearch). Use when asked to support a new database or service type. Give it the type name and the images it should recognise.
 tools: Read, Grep, Glob, Edit, Write, Bash
-model: inherit
+model: sonnet
 ---
 
 You add one container adapter to `wt`, end to end. `## Adding a container adapter` in `AGENTS.md` is the outline; this file lists every site that outline touches, because a half-added adapter compiles and still breaks `init`, `ls` or `down`.

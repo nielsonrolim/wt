@@ -45,3 +45,29 @@ tests/e2e.sh          # full cycle; needs Docker and the postgres:16.7-alpine, m
 ```
 
 `tests/e2e.sh` builds its own compose project (`wte2e`) in a temp dir and cleans it up. Run `wt up` only against that disposable stack: on a real stack, it stops the developer's database during the copy.
+
+## Agent model selection
+
+When the tool that starts an agent lets you choose its model, use the **standard** tier to produce and the **deep** tier where a mistake is expensive and hard to notice. This is a standing request: set the model explicitly, without asking again.
+
+| Tier | Claude Code | OpenCode Go |
+| :--- | :--- | :--- |
+| Deep | Opus 5.5 (`opus`) | Kimi K3.1 Pro (`opencode-go/kimi-k3.1-pro`) |
+| Standard | Sonnet 5.5 (`sonnet`) | DeepSeek V4.1 Flash (`opencode-go/deepseek-v4.1-flash`) |
+
+The agent definitions under `.claude/agents/` and `.opencode/agents/` already set `model:` to match: `invariant-reviewer` is deep; `adapter-scaffolder`, `docs-parity` and `e2e-runner` are standard. Keep both folders in step when you change one.
+
+| Work | Tier |
+| :--- | :--- |
+| Plan, architecture, changes to the `.wt.toml` format or a state-file layout | Deep |
+| Implementation of a well-specified task | Standard |
+| Implementation touching ownership, source stop/restore, database drops or the state file | Deep |
+| Code review of ordinary changes | Standard |
+| Review of high-risk areas (below) | Deep |
+| Final review of a whole diff or release | Deep |
+| QA, tests, fixes listed by a review, documentation, README parity | Standard |
+| Coordination: commits, PRs, gates, task tracking | Standard |
+
+**High-risk areas:** anything that can remove or stop something that is not ours. That is `Env::owns` and the label checks, `down` (containers, volumes, database copies, `--force`), the stop/restart of a source stack (`RestoreOnDrop`, the Ctrl-C handler, `abort_copies`), the state file (`State::load_strict`, `copies_by_app`), hooks and path handling, and the `workspace` integrations that create or close worktrees.
+
+`tests/e2e.sh` stays required for changes to `up`, `down` or the copy steps, whatever the model.
