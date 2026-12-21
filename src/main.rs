@@ -6,6 +6,7 @@ mod envfile;
 mod files;
 mod git;
 mod herdr;
+mod herdr_app;
 mod hooks;
 mod ports;
 mod project;

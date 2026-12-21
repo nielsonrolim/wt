@@ -7,12 +7,13 @@ use anyhow::{Result, bail};
 
 use crate::cmd::known_slugs;
 use crate::config::Config;
+use crate::config::Workspace;
 use crate::database;
 use crate::docker;
 use crate::project::{self, Env, LABEL_PROJECT, LABEL_SLUG};
 use crate::services::Kind;
 use crate::state::{AppState, DatabaseCopy, State};
-use crate::{git, herdr};
+use crate::{git, herdr, herdr_app};
 
 pub struct Options {
     pub keep_checkout: bool,
@@ -102,7 +103,7 @@ pub fn run(slug_arg: Option<&str>, opts: Options) -> Result<()> {
     }
 
     if !opts.keep_checkout {
-        remove_checkout(&main, &env, opts.force)?;
+        remove_checkout(&main, &env, opts.force, cfg.workspace)?;
     }
     match state_after(opts.keep_checkout, dropped) {
         StateAfter::SaveKept => kept_state(&state, docker_ok).save(&env.project, &env.slug)?,
@@ -428,18 +429,35 @@ fn confirm_branch_delete(branch: &str, opts: &Options) -> Result<bool> {
     Ok(ok == Some(true))
 }
 
-fn remove_checkout(main: &Path, env: &Env, force: bool) -> Result<()> {
+/// Closed first: its terminals would hold the checkout open. A failure is
+/// only a warning, since git removes the checkout either way.
+fn close_app_space(path: &Path) {
+    if !herdr_app::available() {
+        return;
+    }
+    let Some(id) = herdr_app::space_id(path) else {
+        return;
+    };
+    if let Err(e) = herdr_app::close_space(&id) {
+        eprintln!("warning: could not close the herdr-app space: {e}");
+    }
+}
+
+fn remove_checkout(main: &Path, env: &Env, force: bool, workspace: Workspace) -> Result<()> {
     if !env.path.is_dir() {
         git::prune(main)?;
         return Ok(());
     }
 
-    let workspace = if herdr::available(main) {
+    if workspace == Workspace::HerdrApp {
+        close_app_space(&env.path);
+    }
+    let open = if workspace == Workspace::Herdr && herdr::available(main) {
         herdr::workspace_id(main, &env.path)
     } else {
         None
     };
-    match workspace {
+    match open {
         Some(ws) => herdr::remove(&ws)?,
         None => {
             if git::remove(main, &env.path, force).is_err() {

@@ -4,13 +4,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::config::Workspace;
 use crate::config::{self, AppConfig, AppId, Config, Mode, Service};
 use crate::database::{self, MarkerState};
 use crate::docker::{Container, Volume};
 use crate::project::{self, Env};
 use crate::services::{self, ContainerSource, Kind, RestoreOnDrop, Source};
 use crate::state::{self, AppState, DatabaseCopy, State};
-use crate::{docker, envfile, files, git, herdr, hooks, ports};
+use crate::{docker, envfile, files, git, herdr, herdr_app, hooks, ports};
 
 /// How one service will come up, resolved before anything is created.
 enum Resolved {
@@ -163,7 +164,7 @@ pub fn run(branch: &str, base: Option<&str>, names: &[String], all: bool) -> Res
         let rev = app_dir_rev(&main, branch, base);
         check_app_dirs_on(&main, &rev, &selected, &config_file)?;
     }
-    create_worktree(&main, &worktree, branch, base)?;
+    create_worktree(&main, &worktree, branch, base, cfg.workspace)?;
     // The branch had each dir; the checkout may still differ (a local edit,
     // a symlink), so check what is really there before writing into it.
     resolve_app_dirs(&mut plans, &config_file)?;
@@ -727,7 +728,13 @@ pub fn refuse_copies(
     )
 }
 
-fn create_worktree(main: &Path, env: &Env, branch: &str, base: Option<&str>) -> Result<()> {
+fn create_worktree(
+    main: &Path,
+    env: &Env,
+    branch: &str,
+    base: Option<&str>,
+    workspace: Workspace,
+) -> Result<()> {
     let path = &env.path;
     if let Some(base) = base
         && git::branch_exists(main, branch)
@@ -753,7 +760,7 @@ fn create_worktree(main: &Path, env: &Env, branch: &str, base: Option<&str>) -> 
         bail!("{branch} is already checked out at {}", holder.display());
     }
 
-    if herdr::available(main) {
+    if workspace == Workspace::Herdr && herdr::available(main) {
         let base = if git::branch_exists(main, branch) {
             None
         } else {
@@ -770,7 +777,20 @@ fn create_worktree(main: &Path, env: &Env, branch: &str, base: Option<&str>) -> 
         bail!("no worktree registered at {}", path.display());
     }
     println!("Created worktree at {}", path.display());
+    if workspace == Workspace::HerdrApp {
+        open_app_space(&env.slug, path);
+    }
     Ok(())
+}
+
+/// The space is a convenience: the worktree stands without it.
+fn open_app_space(name: &str, path: &Path) {
+    if !herdr_app::available() {
+        return;
+    }
+    if let Err(e) = herdr_app::open_space(name, path) {
+        eprintln!("warning: {e}");
+    }
 }
 
 /// The state `up` saves: each app this run selected gets its fresh entry,

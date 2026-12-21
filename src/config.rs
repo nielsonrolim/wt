@@ -41,6 +41,7 @@ impl<'de> Deserialize<'de> for Mode {
 struct File {
     project: Option<String>,
     root: Option<String>,
+    workspace: Option<Workspace>,
     #[serde(default)]
     app: RawAppSection,
     #[serde(default)]
@@ -249,11 +250,35 @@ pub struct Config {
     pub path: Option<PathBuf>,
     pub project: String,
     pub root: PathBuf,
+    pub workspace: Workspace,
     pub docker: Docker,
     /// The top-level `[app]`, `[services.*]` and `[hooks]`.
     pub default: AppConfig,
     /// `[apps.<name>]`, in file order.
     pub extras: Vec<AppConfig>,
+}
+
+/// Which tool creates and removes worktrees, and shows them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Workspace {
+    /// `herdr worktree`, when its server answers; plain git otherwise.
+    Herdr,
+    /// Plain git, plus a space in the Herdr desktop app (`herdr-app`).
+    HerdrApp,
+    /// Plain git only.
+    #[default]
+    Git,
+}
+
+impl Workspace {
+    /// Where worktrees live when `root` is not set, relative to `$HOME`.
+    pub fn default_root(self) -> &'static str {
+        match self {
+            Workspace::HerdrApp => ".herdr-app/worktrees",
+            Workspace::Herdr | Workspace::Git => ".herdr/worktrees",
+        }
+    }
 }
 
 /// Which app of the worktree: the top-level sections, or an `[apps.<name>]`.
@@ -475,9 +500,10 @@ fn resolve(file: File, main_root: &Path, path: Option<PathBuf>) -> Result<Config
         );
     }
 
+    let workspace = file.workspace.unwrap_or_default();
     let root = match file.root {
         Some(r) => expand_tilde(&r),
-        None => home().join(".herdr/worktrees").join(&project),
+        None => home().join(workspace.default_root()).join(&project),
     };
 
     if file.docker.slug_label.as_deref() == Some("") {
@@ -502,6 +528,7 @@ fn resolve(file: File, main_root: &Path, path: Option<PathBuf>) -> Result<Config
         path,
         project,
         root,
+        workspace,
         docker: file.docker,
         default,
         extras,
@@ -1265,6 +1292,19 @@ mod tests {
             err.contains("only available in mode = \"database\""),
             "{err}"
         );
+    }
+
+    #[test]
+    fn workspace_picks_default_root() {
+        let plain = load("project = \"plat\"").unwrap();
+        assert_eq!(plain.workspace, Workspace::Git);
+        assert!(plain.root.ends_with(".herdr/worktrees/plat"));
+        let herdr = load("project = \"plat\"\nworkspace = \"herdr\"").unwrap();
+        assert_eq!(herdr.workspace, Workspace::Herdr);
+        let app = load("project = \"plat\"\nworkspace = \"herdr-app\"").unwrap();
+        assert_eq!(app.workspace, Workspace::HerdrApp);
+        assert!(app.root.ends_with(".herdr-app/worktrees/plat"));
+        assert!(load("workspace = \"tmux\"").is_err());
     }
 
     #[test]

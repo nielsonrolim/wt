@@ -28,7 +28,7 @@ cargo install --git https://github.com/nielsonrolim/wt --locked   # builds from 
 cargo install --path . --root ~/.local   # from a clone; installs ~/.local/bin/wt
 ```
 
-Requires `git` and `docker` (Docker Desktop, OrbStack or colima). Uses Herdr, `direnv` and `sqlite3` when they are installed.
+Requires `git` and `docker` (Docker Desktop, OrbStack or colima). Uses `direnv` and `sqlite3` when they are installed, and Herdr only when `workspace` asks for it.
 
 ## Quick start
 
@@ -50,7 +50,7 @@ Run it from the main checkout. In a monorepo it brings up the default app; `--ap
 
 Steps, in order, for every selected app (the default app alone without `--app` or `--all`); steps 3 and 4 run app by app, and steps 5 to 7 finish each phase for every app before the next:
 
-1. Creates the worktree, once and shared by every app, at `<root>/<slug>`, through Herdr if it is available and with `git worktree add` otherwise. The slug is the branch name lowercased, with every other character turned into `-`, up to 40 characters: `feat/ENG-12_x` → `feat-eng-12-x`. A branch whose slug is already taken by another branch's worktree (`feat/x` and `feat-x`) is refused.
+1. Creates the worktree, once and shared by every app, at `<root>/<slug>`, with `git worktree add`, or through Herdr when `workspace = "herdr"` and its server answers. The slug is the branch name lowercased, with every other character turned into `-`, up to 40 characters: `feat/ENG-12_x` → `feat-eng-12-x`. A branch whose slug is already taken by another branch's worktree (`feat/x` and `feat-x`) is refused.
 2. Picks the ports: the web port and one per service, each from its own range. It skips ports published by any container (stopped ones included), ports already given to another worktree of any project, and ports something is listening on. A service in `mode = "database"` has no port of its own: it uses the source's published port. Every source is resolved first, so a missing source, an unpublished (or non-loopback) port, a foreign database or a source-database typo aborts before the checkout and the state are created. So does an app `dir` that is not a folder on the branch.
 3. Writes each app's env file, copied from the main checkout the first time, and its `.envrc` (in the app's `dir`).
 4. Copies the SQLite files and the `app.copy` paths, and refreshes the `app.refresh` paths.
@@ -118,7 +118,8 @@ Every option, with its default:
 
 ```toml
 project = "<main checkout's directory name, normalized the way compose does>"
-root = "~/.herdr/worktrees/<project>"     # where worktrees live
+root = "~/.herdr/worktrees/<project>"     # where worktrees live (~/.herdr-app/worktrees/<project> with workspace = "herdr-app")
+workspace = "git"           # "git" | "herdr" | "herdr-app": what creates and shows worktrees
 
 [app]
 port_env = "PORT"           # key that receives the web port; "" turns the web port off
@@ -388,7 +389,9 @@ Ports live outside the checkout so they never show up in `git status`. A re-run 
 
 ## Integrations
 
-**Herdr.** When `herdr` is installed and its server answers, `wt` creates and removes worktrees through it, closing the open workspace if there is one. The default `root` is Herdr's worktree directory. `WT_NO_HERDR=1` forces plain git, and `WT_TRUST_REPOSITORY=1` passes `--trust-repository` to Herdr.
+**Herdr.** Only with `workspace = "herdr"` (the default is `git`), when `herdr` is installed and its server answers, `wt` creates and removes worktrees through it, closing the open workspace if there is one. The default `root` is `~/.herdr/worktrees/<project>` whatever `workspace` is (except `herdr-app`), so switching to or from Herdr keeps existing worktrees where they are. `WT_NO_HERDR=1` forces plain git, and `WT_TRUST_REPOSITORY=1` passes `--trust-repository` to Herdr.
+
+**Herdr app.** With `workspace = "herdr-app"`, `wt` creates the worktree with plain git and, when the Herdr desktop app's window is open, opens a space named after the slug in the worktree folder without taking focus. `wt down` closes that space first, so its terminals do not hold the checkout. The app has no worktree commands of its own, so nothing else changes; with no open window, `wt` skips the space silently. `workspace = "git"` uses plain git only, per project, like `WT_NO_HERDR=1` does for every project. The default `root` is `~/.herdr-app/worktrees/<project>`.
 
 **direnv.** The `.envrc` exports only the web port. Many servers (`bin/rails server` and `bin/dev`, for example) read `PORT` from the environment before they load `.env`. `wt` runs `direnv allow` on every rewrite. Leaving out the database port is deliberate: a shell that ran `source .envrc` by hand would keep it after returning to the main checkout, pointing the main checkout at the worktree's database.
 
@@ -399,7 +402,7 @@ Ports live outside the checkout so they never show up in `git status`. A re-run 
 | Variable | Effect |
 |---|---|
 | `WT_CONFIG` | explicit path to the `.wt.toml` |
-| `WT_NO_HERDR=1` | uses `git worktree` even when Herdr is available |
+| `WT_NO_HERDR=1` | uses `git worktree` even with `workspace = "herdr"` |
 | `WT_TRUST_REPOSITORY=1` | passes `--trust-repository` to `herdr worktree create` |
 | `WT_YES=1` | `wt down` without confirmation; the branch is kept |
 | `XDG_CONFIG_HOME`, `XDG_STATE_HOME` | where the out-of-repo config and the port registry live |
