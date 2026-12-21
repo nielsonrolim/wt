@@ -43,6 +43,21 @@ impl Fixture {
         fs::write(&shim, script).unwrap();
         fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
 
+        // No daemon: `wt` then removes the checkout only, whatever the host has.
+        let docker = bin.join("docker");
+        fs::write(&docker, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // `herdr` lists worktrees from `herdr.json` (absent: empty) and logs.
+        let herdr = bin.join("herdr");
+        let herdr_script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{log}'\ncase \"$2\" in\n  list) cat '{json}' 2>/dev/null || echo '{{\"result\": {{\"worktrees\": []}}}}' ;;\n  remove) git -C \"$HERDR_REPO\" worktree remove --force \"$(cat '{json}.path')\" ;;\nesac\n",
+            log = base.join("herdr.log").display(),
+            json = base.join("herdr.json").display(),
+        );
+        fs::write(&herdr, herdr_script).unwrap();
+        fs::set_permissions(&herdr, fs::Permissions::from_mode(0o755)).unwrap();
+
         let fx = Fixture {
             base,
             home,
@@ -93,7 +108,8 @@ impl Fixture {
             .env("XDG_STATE_HOME", self.base.join("state"))
             .env("XDG_CONFIG_HOME", self.base.join("config"))
             .env("WT_YES", "1")
-            .env("WT_NO_HERDR", "1"); // never reach the real Herdr server
+            .env("WT_NO_HERDR", "1") // never reach the real Herdr server
+            .env("HERDR_REPO", &self.repo);
         if let Some((key, value)) = extra {
             cmd.env(key, value);
         }
@@ -294,9 +310,16 @@ fn the_space_is_closed_only_after_the_checkout_is_gone() {
     let path = fx.worktree(".herdr/worktrees", "wsorder", "feat-ten");
     report_space(&fx, "sp1", &path);
     fs::write(fx.base.join("checkout.watch"), path.display().to_string()).unwrap();
+    let _ = fs::remove_file(fx.base.join("checkout")); // `up` wrote it too
 
     ok(&fx.wt(&["down", "feat-ten", "--force"]));
 
+    assert!(
+        fx.calls()
+            .contains(&"do space.close --id sp1 --confirmed true".to_owned()),
+        "{:?}",
+        fx.calls()
+    );
     let seen = fs::read_to_string(fx.base.join("checkout")).unwrap();
     assert_eq!(
         seen.trim(),
@@ -325,4 +348,140 @@ fn down_closes_the_space_even_after_workspace_was_changed() {
             .contains(&"do space.close --id sp2 --confirmed true".to_owned())
     );
     assert!(!path.exists());
+}
+
+#[test]
+fn down_closes_the_space_when_workspace_went_from_herdr_app_to_git() {
+    let fx = Fixture::new("wsback", "workspace = \"herdr-app\"\n", 0, "{}");
+    ok(&fx.wt(&["up", "feat/thirteen"]));
+    let path = fx.worktree(".herdr/worktrees", "wsback", "feat-thirteen");
+    fs::write(
+        fx.repo.join(".wt.toml"),
+        "project = \"wsback\"\nworkspace = \"git\"\n",
+    )
+    .unwrap();
+    report_space(&fx, "sp4", &path);
+
+    ok(&fx.wt(&["down", "feat-thirteen", "--force"]));
+
+    assert!(
+        fx.calls()
+            .contains(&"do space.close --id sp4 --confirmed true".to_owned())
+    );
+}
+
+#[test]
+fn keep_checkout_never_closes_the_space() {
+    let fx = Fixture::new("wskeep", "workspace = \"herdr-app\"\n", 0, "{}");
+    ok(&fx.wt(&["up", "feat/fourteen"]));
+    let path = fx.worktree(".herdr/worktrees", "wskeep", "feat-fourteen");
+    report_space(&fx, "sp5", &path);
+
+    ok(&fx.wt(&["down", "feat-fourteen", "--keep-checkout", "--force"]));
+
+    assert!(
+        !fx.calls().iter().any(|c| c.contains("space.close")),
+        "{:?}",
+        fx.calls()
+    );
+    assert!(path.is_dir());
+}
+
+#[test]
+fn down_removes_through_herdr_when_it_has_the_worktree_open_whatever_workspace_says() {
+    let fx = Fixture::new("wsherd", "", 0, "{}");
+    ok(&fx.wt(&["up", "feat/fifteen"]));
+    let path = fx.worktree(".herdr/worktrees", "wsherd", "feat-fifteen");
+    fs::write(
+        fx.base.join("herdr.json"),
+        format!(
+            r#"{{"result": {{"worktrees": [{{"path": "{}", "open_workspace_id": "ws-1"}}]}}}}"#,
+            path.display()
+        ),
+    )
+    .unwrap();
+    fs::write(fx.base.join("herdr.json.path"), path.display().to_string()).unwrap();
+
+    // `workspace` is the default (git) and Herdr is allowed, so down uses it.
+    let out = fx.run(
+        &["down", "feat-fifteen", "--force"],
+        Some(("WT_NO_HERDR", "0")),
+    );
+    ok(&out);
+
+    let log = fs::read_to_string(fx.base.join("herdr.log")).unwrap();
+    assert!(
+        log.contains("worktree remove --workspace ws-1 --force"),
+        "{log}"
+    );
+    assert!(!path.exists());
+}
+
+#[test]
+fn down_never_asks_herdr_when_wt_no_herdr_is_set() {
+    let fx = Fixture::new("wsnoh", "", 0, "{}");
+    ok(&fx.wt(&["up", "feat/sixteen"]));
+    ok(&fx.wt(&["down", "feat-sixteen", "--force"]));
+
+    assert!(!fx.base.join("herdr.log").exists());
+}
+
+#[test]
+fn a_branch_is_deleted_even_when_closing_the_space_ends_the_terminal() {
+    let fx = Fixture::new("wshup", "workspace = \"herdr-app\"\n", 0, "{}");
+    ok(&fx.wt(&["up", "feat/seventeen"]));
+    let path = fx.worktree(".herdr/worktrees", "wshup", "feat-seventeen");
+    report_space(&fx, "sp6", &path);
+    // Closing a space hangs up the terminal it was run from, like the real app.
+    let shim = fx.bin.join("herdr-app");
+    let script = fs::read_to_string(&shim).unwrap().replace(
+        "  do) if",
+        "  do) [ \"$2\" = space.close ] && kill -HUP $PPID; if",
+    );
+    assert!(script.contains("kill -HUP"), "the shim patch did not apply");
+    fs::write(&shim, script).unwrap();
+
+    let _ = fx.wt(&["down", "feat-seventeen", "--force", "--delete-branch"]);
+
+    let out = Command::new("git")
+        .args(["branch", "--list", "feat/seventeen"])
+        .current_dir(&fx.repo)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+        "the branch survived: {:?}",
+        out
+    );
+}
+
+#[test]
+fn the_space_is_closed_even_when_deleting_the_branch_fails() {
+    let fx = Fixture::new("wsbrfail", "workspace = \"herdr-app\"\n", 0, "{}");
+    ok(&fx.wt(&["up", "feat/eighteen"]));
+    let path = fx.worktree(".herdr/worktrees", "wsbrfail", "feat-eighteen");
+    report_space(&fx, "sp7", &path);
+    // A `git` that refuses every `branch` command, and runs the real one otherwise.
+    let real = Command::new("which").arg("git").output().unwrap().stdout;
+    let real = String::from_utf8(real).unwrap();
+    let shim = fx.bin.join("git");
+    fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = branch ] && exit 1; done\nexec {} \"$@\"\n",
+            real.trim()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = fx.wt(&["down", "feat-eighteen", "--force", "--delete-branch"]);
+
+    assert!(!out.status.success());
+    assert!(
+        fx.calls()
+            .contains(&"do space.close --id sp7 --confirmed true".to_owned()),
+        "{:?}",
+        fx.calls()
+    );
 }

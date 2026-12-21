@@ -110,20 +110,28 @@ pub fn run(slug_arg: Option<&str>, opts: Options) -> Result<()> {
         StateAfter::Leave => {}
     }
 
-    if let Some(branch) = &branch {
-        if delete_branch {
-            git::delete_branch(&main, branch)?;
-            println!("Deleted branch {branch}.");
-        } else {
-            println!("Branch {branch} was kept.");
-        }
-    }
-    // Last, and whatever `workspace` says now: it may have changed since `up`.
-    // Closing the space ends its terminals, which may include this one, so
-    // nothing may be left to do after it.
+    // The branch first, its result kept: closing the space ends its terminals,
+    // which may include this one, so it is the last thing `down` does and
+    // anything after it may never run. It closes whatever `workspace` says
+    // now, since that may have changed since `up`, and even when the branch
+    // step failed.
+    let branch_result = finish_branch(&main, branch.as_deref(), delete_branch);
     if !opts.keep_checkout {
         close_app_space(&env.path);
     }
+    branch_result
+}
+
+fn finish_branch(main: &Path, branch: Option<&str>, delete: bool) -> Result<()> {
+    let Some(branch) = branch else {
+        return Ok(());
+    };
+    if !delete {
+        println!("Branch {branch} was kept.");
+        return Ok(());
+    }
+    git::delete_branch(main, branch)?;
+    println!("Deleted branch {branch}.");
     Ok(())
 }
 

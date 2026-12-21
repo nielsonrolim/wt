@@ -28,7 +28,7 @@ cargo install --git https://github.com/nielsonrolim/wt --locked   # builds from 
 cargo install --path . --root ~/.local   # from a clone; installs ~/.local/bin/wt
 ```
 
-Requires `git` and `docker` (Docker Desktop, OrbStack or colima). Uses `direnv` and `sqlite3` when they are installed, and Herdr only when `workspace` asks for it.
+Requires `git` and `docker` (Docker Desktop, OrbStack or colima). Uses `direnv` and `sqlite3` when they are installed, and Herdr only when it is set up for it (`up` follows `workspace`; `down` also uses Herdr when it holds the worktree).
 
 ## Quick start
 
@@ -389,9 +389,9 @@ Ports live outside the checkout so they never show up in `git status`. A re-run 
 
 ## Integrations
 
-**Herdr.** Only with `workspace = "herdr"` (the default is `git`), when `herdr` is installed and its server answers, `wt` creates and removes worktrees through it, closing the open workspace if there is one. The default `root` is `~/.herdr/worktrees/<project>` whatever `workspace` is, so switching to or from Herdr keeps existing worktrees where they are. `WT_NO_HERDR=1` forces plain git, and `WT_TRUST_REPOSITORY=1` passes `--trust-repository` to Herdr.
+**Herdr.** With `workspace = "herdr"` (the default is `git`), when `herdr` is installed and its server answers, `wt up` creates the worktree through it. `wt down` removes a worktree through Herdr whenever Herdr has it open, whatever `workspace` says, closing its workspace. The default `root` is `~/.herdr/worktrees/<project>` whatever `workspace` is, so switching to or from Herdr keeps existing worktrees where they are. `WT_NO_HERDR=1` forces plain git, and `WT_TRUST_REPOSITORY=1` passes `--trust-repository` to Herdr.
 
-**Herdr app.** With `workspace = "herdr-app"`, `wt` creates the worktree with plain git and, when the Herdr desktop app's window is open, opens a space named after the slug in the worktree folder without taking focus. `wt down` closes that space last, after the checkout is removed, because closing it ends its terminals (this one too, if you run `wt down` from inside the space). `wt down` looks the space up by folder whatever `workspace` says now, so changing the setting after `wt up` does not leave one behind. The app has no worktree commands of its own, so nothing else changes; with no open window, `wt` skips the space silently. `workspace = "git"` uses plain git only, per project, like `WT_NO_HERDR=1` does for every project.
+**Herdr app.** With `workspace = "herdr-app"`, `wt` creates the worktree with plain git and, when the Herdr desktop app's window is open, opens a space named after the slug in the worktree folder without taking focus. `wt down` closes that space last, after the checkout and the branch step (never with `--keep-checkout`), because closing it ends its terminals (this one too, if you run `wt down` from inside the space). `wt down` looks the space up by folder whatever `workspace` says now, so changing the setting after `wt up` does not leave one behind. The app has no worktree commands of its own, so nothing else changes; with no open window, `wt` skips the space silently. `up` only touches Herdr or the app when `workspace` asks for it; `workspace = "git"` and `WT_NO_HERDR=1` do not stop `wt down` from looking for a space of the app.
 
 **direnv.** The `.envrc` exports only the web port. Many servers (`bin/rails server` and `bin/dev`, for example) read `PORT` from the environment before they load `.env`. `wt` runs `direnv allow` on every rewrite. Leaving out the database port is deliberate: a shell that ran `source .envrc` by hand would keep it after returning to the main checkout, pointing the main checkout at the worktree's database.
 
@@ -399,14 +399,14 @@ Ports live outside the checkout so they never show up in `git status`. A re-run 
 
 ## Upgrading to 0.6
 
-Before 0.6, `wt` used Herdr whenever its server answered. Now the default is `workspace = "git"`; add `workspace = "herdr"` to keep the old behaviour. `wt down` still removes a worktree through Herdr when Herdr has it open, whatever `workspace` says.
+Before 0.6, `wt` used Herdr whenever its server answered. Now the default is `workspace = "git"`; add `workspace = "herdr"` to keep the old behaviour. 0.6.0 put `herdr-app` worktrees in `~/.herdr-app/worktrees/<project>`; since 0.6.1 every `workspace` shares `~/.herdr/worktrees/<project>`, so set `root` to `~/.herdr-app/worktrees/` followed by your project name (`<project>` is not expanded), or move those worktrees with `git worktree move`. Until then `wt down` cannot find the old checkout. `wt down` still removes a worktree through Herdr when Herdr has it open, whatever `workspace` says.
 
 ## Environment variables
 
 | Variable | Effect |
 |---|---|
 | `WT_CONFIG` | explicit path to the `.wt.toml` |
-| `WT_NO_HERDR=1` | uses `git worktree` even with `workspace = "herdr"` (it does not affect `herdr-app`) |
+| `WT_NO_HERDR=1` | uses `git worktree` even with `workspace = "herdr"`, and stops `wt down` from asking Herdr (it does not affect `herdr-app`) |
 | `WT_TRUST_REPOSITORY=1` | passes `--trust-repository` to `herdr worktree create` |
 | `WT_YES=1` | `wt down` without confirmation; the branch is kept |
 | `XDG_CONFIG_HOME`, `XDG_STATE_HOME` | where the out-of-repo config and the port registry live |
