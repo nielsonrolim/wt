@@ -7,7 +7,6 @@ use anyhow::{Result, bail};
 
 use crate::cmd::known_slugs;
 use crate::config::Config;
-use crate::config::Workspace;
 use crate::database;
 use crate::docker;
 use crate::project::{self, Env, LABEL_PROJECT, LABEL_SLUG};
@@ -103,7 +102,7 @@ pub fn run(slug_arg: Option<&str>, opts: Options) -> Result<()> {
     }
 
     if !opts.keep_checkout {
-        remove_checkout(&main, &env, opts.force, cfg.workspace)?;
+        remove_checkout(&main, &env, opts.force)?;
     }
     match state_after(opts.keep_checkout, dropped) {
         StateAfter::SaveKept => kept_state(&state, docker_ok).save(&env.project, &env.slug)?,
@@ -118,6 +117,12 @@ pub fn run(slug_arg: Option<&str>, opts: Options) -> Result<()> {
         } else {
             println!("Branch {branch} was kept.");
         }
+    }
+    // Last, and whatever `workspace` says now: it may have changed since `up`.
+    // Closing the space ends its terminals, which may include this one, so
+    // nothing may be left to do after it.
+    if !opts.keep_checkout {
+        close_app_space(&env.path);
     }
     Ok(())
 }
@@ -429,8 +434,7 @@ fn confirm_branch_delete(branch: &str, opts: &Options) -> Result<bool> {
     Ok(ok == Some(true))
 }
 
-/// Closed first: its terminals would hold the checkout open. A failure is
-/// only a warning, since git removes the checkout either way.
+/// A failure is only a warning: the checkout is already gone.
 fn close_app_space(path: &Path) {
     if !herdr_app::available() {
         return;
@@ -443,16 +447,15 @@ fn close_app_space(path: &Path) {
     }
 }
 
-fn remove_checkout(main: &Path, env: &Env, force: bool, workspace: Workspace) -> Result<()> {
+fn remove_checkout(main: &Path, env: &Env, force: bool) -> Result<()> {
     if !env.path.is_dir() {
         git::prune(main)?;
         return Ok(());
     }
 
-    if workspace == Workspace::HerdrApp {
-        close_app_space(&env.path);
-    }
-    let open = if workspace == Workspace::Herdr && herdr::available(main) {
+    // Looked up by path, whatever `workspace` says now: the worktree may have
+    // been created under another setting.
+    let open = if herdr::available(main) {
         herdr::workspace_id(main, &env.path)
     } else {
         None

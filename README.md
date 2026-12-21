@@ -118,7 +118,7 @@ Every option, with its default:
 
 ```toml
 project = "<main checkout's directory name, normalized the way compose does>"
-root = "~/.herdr/worktrees/<project>"     # where worktrees live (~/.herdr-app/worktrees/<project> with workspace = "herdr-app")
+root = "~/.herdr/worktrees/<project>"     # where worktrees live, whatever `workspace` is
 workspace = "git"           # "git" | "herdr" | "herdr-app": what creates and shows worktrees
 
 [app]
@@ -389,20 +389,24 @@ Ports live outside the checkout so they never show up in `git status`. A re-run 
 
 ## Integrations
 
-**Herdr.** Only with `workspace = "herdr"` (the default is `git`), when `herdr` is installed and its server answers, `wt` creates and removes worktrees through it, closing the open workspace if there is one. The default `root` is `~/.herdr/worktrees/<project>` whatever `workspace` is (except `herdr-app`), so switching to or from Herdr keeps existing worktrees where they are. `WT_NO_HERDR=1` forces plain git, and `WT_TRUST_REPOSITORY=1` passes `--trust-repository` to Herdr.
+**Herdr.** Only with `workspace = "herdr"` (the default is `git`), when `herdr` is installed and its server answers, `wt` creates and removes worktrees through it, closing the open workspace if there is one. The default `root` is `~/.herdr/worktrees/<project>` whatever `workspace` is, so switching to or from Herdr keeps existing worktrees where they are. `WT_NO_HERDR=1` forces plain git, and `WT_TRUST_REPOSITORY=1` passes `--trust-repository` to Herdr.
 
-**Herdr app.** With `workspace = "herdr-app"`, `wt` creates the worktree with plain git and, when the Herdr desktop app's window is open, opens a space named after the slug in the worktree folder without taking focus. `wt down` closes that space first, so its terminals do not hold the checkout. The app has no worktree commands of its own, so nothing else changes; with no open window, `wt` skips the space silently. `workspace = "git"` uses plain git only, per project, like `WT_NO_HERDR=1` does for every project. The default `root` is `~/.herdr-app/worktrees/<project>`.
+**Herdr app.** With `workspace = "herdr-app"`, `wt` creates the worktree with plain git and, when the Herdr desktop app's window is open, opens a space named after the slug in the worktree folder without taking focus. `wt down` closes that space last, after the checkout is removed, because closing it ends its terminals (this one too, if you run `wt down` from inside the space). `wt down` looks the space up by folder whatever `workspace` says now, so changing the setting after `wt up` does not leave one behind. The app has no worktree commands of its own, so nothing else changes; with no open window, `wt` skips the space silently. `workspace = "git"` uses plain git only, per project, like `WT_NO_HERDR=1` does for every project.
 
 **direnv.** The `.envrc` exports only the web port. Many servers (`bin/rails server` and `bin/dev`, for example) read `PORT` from the environment before they load `.env`. `wt` runs `direnv allow` on every rewrite. Leaving out the database port is deliberate: a shell that ran `source .envrc` by hand would keep it after returning to the main checkout, pointing the main checkout at the worktree's database.
 
 **Browser sessions.** Cookies ignore the port, so two worktrees on `localhost` share one session and sign each other out. Open each one on its own subdomain: `http://feat-x.localhost:3001`.
+
+## Upgrading to 0.6
+
+Before 0.6, `wt` used Herdr whenever its server answered. Now the default is `workspace = "git"`; add `workspace = "herdr"` to keep the old behaviour. `wt down` still removes a worktree through Herdr when Herdr has it open, whatever `workspace` says.
 
 ## Environment variables
 
 | Variable | Effect |
 |---|---|
 | `WT_CONFIG` | explicit path to the `.wt.toml` |
-| `WT_NO_HERDR=1` | uses `git worktree` even with `workspace = "herdr"` |
+| `WT_NO_HERDR=1` | uses `git worktree` even with `workspace = "herdr"` (it does not affect `herdr-app`) |
 | `WT_TRUST_REPOSITORY=1` | passes `--trust-repository` to `herdr worktree create` |
 | `WT_YES=1` | `wt down` without confirmation; the branch is kept |
 | `XDG_CONFIG_HOME`, `XDG_STATE_HOME` | where the out-of-repo config and the port registry live |

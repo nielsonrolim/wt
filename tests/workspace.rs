@@ -35,8 +35,9 @@ impl Fixture {
         let log = base.join("herdr-app.log");
 
         let script = format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1\" in\n  status) exit {status} ;;\n  ls) cat <<'JSON'\n{ls}\nJSON\n  ;;\nesac\n",
-            log.display()
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1\" in\n  do) if [ -d \"$(cat '{when}.watch' 2>/dev/null)\" ]; then echo present > '{when}'; else echo gone > '{when}'; fi ;;\n  status) exit {status} ;;\n  ls) cat <<'JSON'\n{ls}\nJSON\n  ;;\nesac\n",
+            log.display(),
+            when = base.join("checkout").display(),
         );
         let shim = bin.join("herdr-app");
         fs::write(&shim, script).unwrap();
@@ -92,7 +93,7 @@ impl Fixture {
             .env("XDG_STATE_HOME", self.base.join("state"))
             .env("XDG_CONFIG_HOME", self.base.join("config"))
             .env("WT_YES", "1")
-            .env_remove("WT_NO_HERDR");
+            .env("WT_NO_HERDR", "1"); // never reach the real Herdr server
         if let Some((key, value)) = extra {
             cmd.env(key, value);
         }
@@ -155,7 +156,7 @@ fn herdr_app_up_opens_a_space_without_taking_focus() {
     let fx = Fixture::new("wsapp", "workspace = \"herdr-app\"\n", 0, "{}");
     ok(&fx.wt(&["up", "feat/two"]));
 
-    let path = fx.worktree(".herdr-app/worktrees", "wsapp", "feat-two");
+    let path = fx.worktree(".herdr/worktrees", "wsapp", "feat-two");
     assert!(path.is_dir() && is_worktree(&fx, &path));
     assert_eq!(
         fx.calls(),
@@ -173,7 +174,7 @@ fn herdr_app_up_opens_a_space_without_taking_focus() {
 fn herdr_app_down_closes_the_space_that_holds_the_checkout() {
     let fx = Fixture::new("wsdown", "workspace = \"herdr-app\"\n", 0, "{}");
     ok(&fx.wt(&["up", "feat/three"]));
-    let path = fx.worktree(".herdr-app/worktrees", "wsdown", "feat-three");
+    let path = fx.worktree(".herdr/worktrees", "wsdown", "feat-three");
 
     // The app now reports a space for that folder, plus an unrelated one.
     let ls = format!(
@@ -213,7 +214,7 @@ fn herdr_app_with_no_open_window_still_creates_the_worktree_quietly() {
     let out = fx.wt(&["up", "feat/five"]);
     ok(&out);
 
-    let path = fx.worktree(".herdr-app/worktrees", "wsoff", "feat-five");
+    let path = fx.worktree(".herdr/worktrees", "wsoff", "feat-five");
     assert!(path.is_dir() && is_worktree(&fx, &path));
     assert_eq!(fx.calls(), ["status"]);
     assert!(!stderr(&out).contains("warning"), "{}", stderr(&out));
@@ -237,7 +238,7 @@ fn an_explicit_root_wins_over_the_workspace_default() {
 
     assert!(root.join("feat-six").is_dir());
     assert!(
-        !fx.worktree(".herdr-app/worktrees", "wsroot", "feat-six")
+        !fx.worktree(".herdr/worktrees", "wsroot", "feat-six")
             .exists()
     );
 }
@@ -270,4 +271,58 @@ fn an_unknown_workspace_is_rejected_with_the_valid_names() {
     assert!(err.contains("unknown variant `nope`"), "{err}");
     assert!(err.contains("herdr-app"), "{err}");
     assert!(fx.calls().is_empty());
+}
+
+/// Makes the fake app report one space, for `folder`.
+fn report_space(fx: &Fixture, id: &str, folder: &Path) {
+    let ls = format!(
+        r#"{{"spaces": [{{"id": "{id}", "folder": "{}"}}]}}"#,
+        folder.display()
+    );
+    let shim = fx.bin.join("herdr-app");
+    let script = fs::read_to_string(&shim)
+        .unwrap()
+        .replace("\n{}\nJSON", &format!("\n{ls}\nJSON"));
+    fs::write(&shim, script).unwrap();
+    fs::write(&fx.log, "").unwrap();
+}
+
+#[test]
+fn the_space_is_closed_only_after_the_checkout_is_gone() {
+    let fx = Fixture::new("wsorder", "workspace = \"herdr-app\"\n", 0, "{}");
+    ok(&fx.wt(&["up", "feat/ten"]));
+    let path = fx.worktree(".herdr/worktrees", "wsorder", "feat-ten");
+    report_space(&fx, "sp1", &path);
+    fs::write(fx.base.join("checkout.watch"), path.display().to_string()).unwrap();
+
+    ok(&fx.wt(&["down", "feat-ten", "--force"]));
+
+    let seen = fs::read_to_string(fx.base.join("checkout")).unwrap();
+    assert_eq!(
+        seen.trim(),
+        "gone",
+        "the space closed while the checkout existed"
+    );
+}
+
+#[test]
+fn down_closes_the_space_even_after_workspace_was_changed() {
+    // Created with plain git, then the config opted into herdr-app.
+    let fx = Fixture::new("wsswitch", "", 0, "{}");
+    ok(&fx.wt(&["up", "feat/eleven"]));
+    let path = fx.worktree(".herdr/worktrees", "wsswitch", "feat-eleven");
+    fs::write(
+        fx.repo.join(".wt.toml"),
+        "project = \"wsswitch\"\nworkspace = \"herdr-app\"\n",
+    )
+    .unwrap();
+    report_space(&fx, "sp2", &path);
+
+    ok(&fx.wt(&["down", "feat-eleven", "--force"]));
+
+    assert!(
+        fx.calls()
+            .contains(&"do space.close --id sp2 --confirmed true".to_owned())
+    );
+    assert!(!path.exists());
 }

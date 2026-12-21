@@ -258,6 +258,9 @@ pub struct Config {
     pub extras: Vec<AppConfig>,
 }
 
+/// Where worktrees live when `root` is not set, relative to `$HOME`.
+const DEFAULT_ROOT: &str = ".herdr/worktrees";
+
 /// Which tool creates and removes worktrees, and shows them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -269,16 +272,6 @@ pub enum Workspace {
     /// Plain git only.
     #[default]
     Git,
-}
-
-impl Workspace {
-    /// Where worktrees live when `root` is not set, relative to `$HOME`.
-    pub fn default_root(self) -> &'static str {
-        match self {
-            Workspace::HerdrApp => ".herdr-app/worktrees",
-            Workspace::Herdr | Workspace::Git => ".herdr/worktrees",
-        }
-    }
 }
 
 /// Which app of the worktree: the top-level sections, or an `[apps.<name>]`.
@@ -501,9 +494,11 @@ fn resolve(file: File, main_root: &Path, path: Option<PathBuf>) -> Result<Config
     }
 
     let workspace = file.workspace.unwrap_or_default();
+    // The same default whatever `workspace` is, so changing it never hides the
+    // worktrees an earlier run created.
     let root = match file.root {
         Some(r) => expand_tilde(&r),
-        None => home().join(workspace.default_root()).join(&project),
+        None => home().join(DEFAULT_ROOT).join(&project),
     };
 
     if file.docker.slug_label.as_deref() == Some("") {
@@ -1303,7 +1298,7 @@ mod tests {
         assert_eq!(herdr.workspace, Workspace::Herdr);
         let app = load("project = \"plat\"\nworkspace = \"herdr-app\"").unwrap();
         assert_eq!(app.workspace, Workspace::HerdrApp);
-        assert!(app.root.ends_with(".herdr-app/worktrees/plat"));
+        assert!(app.root.ends_with(".herdr/worktrees/plat"));
         assert!(load("workspace = \"tmux\"").is_err());
     }
 
@@ -1317,11 +1312,13 @@ mod tests {
     }
 
     #[test]
-    fn git_and_herdr_share_a_default_root() {
+    fn every_workspace_shares_one_default_root() {
         let git = load("project = \"plat\"\nworkspace = \"git\"").unwrap();
-        let herdr = load("project = \"plat\"\nworkspace = \"herdr\"").unwrap();
-        assert_eq!(git.root, herdr.root);
-        assert!(herdr.root.ends_with(".herdr/worktrees/plat"));
+        for workspace in ["herdr", "herdr-app"] {
+            let cfg = load(&format!("project = \"plat\"\nworkspace = \"{workspace}\"")).unwrap();
+            assert_eq!(cfg.root, git.root, "{workspace}");
+        }
+        assert!(git.root.ends_with(".herdr/worktrees/plat"));
     }
 
     #[test]
