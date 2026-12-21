@@ -871,6 +871,7 @@ mod tests {
             env: kind.default_env(),
             database: None,
             check_sql: None,
+            derived: Vec::new(),
         }
     }
 }

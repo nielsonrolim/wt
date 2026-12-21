@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer, de};
 
+use crate::database::Derived;
 use crate::services::Kind;
 
 pub const FILE_NAME: &str = ".wt.toml";
@@ -143,6 +144,7 @@ struct ServiceFile {
     env: Option<BTreeMap<String, String>>,
     database: Option<String>,
     check_sql: Option<String>,
+    derived: Option<Vec<String>>,
 }
 
 /// How the clone's Docker resources are named and labelled, for repos that
@@ -243,6 +245,16 @@ pub struct Service {
     pub database: Option<String>,
     /// A query that must succeed on the clone before `up` calls it good.
     pub check_sql: Option<String>,
+    /// Databases the app makes from a copy's name, which `down` drops with it.
+    pub derived: Vec<DerivedPattern>,
+}
+
+/// One `derived` entry: which copy it follows and the text around its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedPattern {
+    /// The source database whose copy it follows; `None` is the primary.
+    pub source: Option<String>,
+    pub parts: Derived,
 }
 
 #[derive(Debug)]
@@ -657,6 +669,20 @@ fn resolve_app(
 
         let env = entry.env.unwrap_or_else(|| kind.default_env());
         check_env(&svc, mode, &databases, &env)?;
+        let derived = match entry.derived {
+            None => Vec::new(),
+            Some(_) if mode != Mode::Database => {
+                bail!("{svc}.derived requires mode = \"database\"")
+            }
+            Some(list) => list
+                .iter()
+                .enumerate()
+                .map(|(i, raw)| {
+                    derived_pattern(raw, &databases)
+                        .with_context(|| format!("{svc}.derived[{i}] = {raw:?}"))
+                })
+                .collect::<Result<Vec<_>>>()?,
+        };
 
         let port_range = entry.port_range.unwrap_or(kind.default_port_range());
         check_range(&format!("{svc}.port_range"), port_range)?;
@@ -673,6 +699,7 @@ fn resolve_app(
             env,
             database: entry.database,
             check_sql: entry.check_sql,
+            derived,
         });
     }
 
@@ -950,6 +977,34 @@ fn inside_worktree(key: &str, dir: &str) -> Result<PathBuf> {
         path.push(".");
     }
     Ok(path)
+}
+
+/// One `derived` entry, split around its single `{database}` or
+/// `{database:<source>}`.
+fn derived_pattern(raw: &str, databases: &[String]) -> Result<DerivedPattern> {
+    let mut tokens = Vec::new();
+    // `Derived::new` refuses a NUL, so one already in the value cannot pass
+    // for the token's place.
+    let marked = map_placeholders(raw, |token| {
+        tokens.push(token.to_string());
+        Some("\0".to_string())
+    });
+    let [token] = tokens.as_slice() else {
+        bail!("it must hold exactly one {{database}} or {{database:<source>}}");
+    };
+    let source = match token.as_str() {
+        "database" => None,
+        other => match other.strip_prefix("database:") {
+            Some(db) if databases.iter().any(|d| d == db) => Some(db.to_string()),
+            Some(db) => bail!("it references database {db:?}, which is not in databases"),
+            None => bail!("unknown placeholder {{{token}}}"),
+        },
+    };
+    let (prefix, suffix) = marked.split_once('\0').expect("one token was replaced");
+    Ok(DerivedPattern {
+        source,
+        parts: Derived::new(prefix, suffix)?,
+    })
 }
 
 fn check_range(name: &str, (first, last): (u16, u16)) -> Result<()> {
@@ -2403,5 +2458,92 @@ after_services = [["mise", "exec", "--", "bin/rails", "db:migrate"]]
             e.contains("\"nope\"") && e.contains("default, web, api"),
             "{e}"
         );
+    }
+
+    // ---- derived ----
+
+    const DERIVED_BASE: &str = "[services.postgres]\nmode = \"database\"\ndatabases = [\"dev\", \"test\"]\nenv = { U = \"x/{database}\" }\n";
+
+    fn derived(list: &str) -> Result<Config> {
+        load(&format!("{DERIVED_BASE}derived = {list}"))
+    }
+
+    fn derived_err(list: &str) -> String {
+        format!("{:#}", derived(list).unwrap_err())
+    }
+
+    #[test]
+    fn derived_follows_the_primary_or_a_named_source() {
+        let cfg = derived(r#"["{database}_*", "test_{database:test}"]"#).unwrap();
+        let pg = cfg.service(Kind::Postgres).unwrap();
+        assert_eq!(
+            pg.derived,
+            vec![
+                DerivedPattern {
+                    source: None,
+                    parts: Derived::new("", "_*").unwrap(),
+                },
+                DerivedPattern {
+                    source: Some("test".into()),
+                    parts: Derived::new("test_", "").unwrap(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn derived_defaults_to_none() {
+        let cfg = load(DERIVED_BASE).unwrap();
+        assert!(cfg.service(Kind::Postgres).unwrap().derived.is_empty());
+    }
+
+    #[test]
+    fn derived_needs_database_mode() {
+        let e = format!(
+            "{:#}",
+            load("[services.postgres]\nderived = [\"{database}_*\"]").unwrap_err()
+        );
+        assert!(
+            e.contains("services.postgres.derived requires mode = \"database\""),
+            "{e}"
+        );
+        let redis = format!(
+            "{:#}",
+            load("[services.redis]\nderived = [\"x\"]").unwrap_err()
+        );
+        assert!(
+            redis.contains("services.redis.derived requires mode = \"database\""),
+            "{redis}"
+        );
+    }
+
+    #[test]
+    fn derived_refuses_a_pattern_reserving_too_much_of_the_name() {
+        let e = derived_err(r#"["{database}_*_*_*_*_*"]"#);
+        assert!(e.contains("services.postgres.derived[0]"), "{e}");
+        assert!(e.contains("at most 20"), "{e}");
+    }
+
+    #[test]
+    fn derived_needs_exactly_one_database_placeholder() {
+        let none = derived_err(r#"["plain_*"]"#);
+        assert!(none.contains("services.postgres.derived[0]"), "{none}");
+        assert!(none.contains("exactly one"), "{none}");
+        assert!(derived_err(r#"["{database}_{database:test}"]"#).contains("exactly one"));
+    }
+
+    #[test]
+    fn derived_refuses_an_unknown_source_or_placeholder() {
+        assert!(derived_err(r#"["{database:nope}_*"]"#).contains("not in databases"));
+        assert!(derived_err(r#"["{port}_*"]"#).contains("unknown placeholder"));
+    }
+
+    #[test]
+    fn derived_refuses_what_the_pattern_rules_refuse() {
+        let e = derived_err(r#"["{database}_*", "*_{database}"]"#);
+        assert!(e.contains("services.postgres.derived[1]"), "{e}");
+        assert!(e.contains("only follow the copy"), "{e}");
+        assert!(derived_err(r#"["{database}"]"#).contains("names the copy itself"));
+        assert!(derived_err(r#"["{database}-*"]"#).contains("not allowed"));
     }
 }
