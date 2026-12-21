@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::{AppName, Service, map_placeholders};
+use crate::config::{AppName, DerivedPattern, Service, map_placeholders};
 use crate::docker::{self, Container};
 use crate::project::Env;
 use crate::services::ContainerSource;
@@ -49,6 +49,11 @@ fn fnv1a(text: &str) -> u64 {
     hash
 }
 
+#[cfg(test)]
+pub fn target_name(project: &str, slug: &str, app: Option<&AppName>, database: &str) -> String {
+    target_name_within(project, slug, app, database, 0)
+}
+
 /// Deterministic and independent of the list order: the suffix comes from the
 /// source database's name, never its position.
 ///
@@ -56,14 +61,26 @@ fn fnv1a(text: &str) -> u64 {
 /// `__`, so in an untruncated name one marks the default app and two an extra,
 /// and no slug can make one look like the other. When too long, the app goes
 /// into the hash instead.
-pub fn target_name(project: &str, slug: &str, app: Option<&AppName>, database: &str) -> String {
+///
+/// `reserve` keeps the name that many bytes short of the limit, so the
+/// databases the app derives from it still fit: past the limit Postgres
+/// truncates without a word, and a derived name could land on the copy itself.
+/// With no reserve the name is the one wt has always given.
+pub fn target_name_within(
+    project: &str,
+    slug: &str,
+    app: Option<&AppName>,
+    database: &str,
+    reserve: usize,
+) -> String {
+    let max = MAX_NAME - reserve.min(MAX_RESERVE);
     let mut base = format!("wt_{}_{}", sanitize(project), sanitize(slug));
     if let Some(app) = app {
         base = format!("{base}__{}", sanitize(app.as_str()));
     }
     let suffix = sanitize(database);
     let full = format!("{base}__{suffix}");
-    if full.len() <= MAX_NAME {
+    if full.len() <= max {
         return full;
     }
     let hash = match app {
@@ -71,7 +88,7 @@ pub fn target_name(project: &str, slug: &str, app: Option<&AppName>, database: &
         Some(app) => fnv1a(&format!("{project}\0{slug}\0{app}\0{database}")),
     };
     let prefix = format!("wt_{:08x}__", hash as u32);
-    let budget = MAX_NAME - prefix.len();
+    let budget = max - prefix.len();
     format!("{prefix}{}", shorten(&suffix, budget))
 }
 
@@ -87,11 +104,24 @@ fn shorten(text: &str, budget: usize) -> String {
 /// The target for every source database, refusing two names that sanitize to
 /// the same target, a name with no usable characters, and a target that is
 /// itself one of the sources.
+#[cfg(test)]
 pub fn targets(
     project: &str,
     slug: &str,
     app: Option<&AppName>,
     databases: &[String],
+) -> Result<Vec<(String, String)>> {
+    targets_reserving(project, slug, app, databases, &BTreeMap::new())
+}
+
+/// [`targets`], each name kept as many bytes short as its source's derived
+/// patterns reserve.
+pub fn targets_reserving(
+    project: &str,
+    slug: &str,
+    app: Option<&AppName>,
+    databases: &[String],
+    reserves: &BTreeMap<String, usize>,
 ) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     let mut seen: BTreeMap<String, String> = BTreeMap::new();
@@ -99,7 +129,8 @@ pub fn targets(
         if sanitize(database).is_empty() {
             bail!("database name {database:?} has no characters usable in a target");
         }
-        let target = target_name(project, slug, app, database);
+        let reserve = reserves.get(database).copied().unwrap_or(0);
+        let target = target_name_within(project, slug, app, database, reserve);
         check_not_self(database, &target)?;
         if let Some(other) = seen.get(&target) {
             bail!("databases {other:?} and {database:?} both map to {target}");
@@ -227,13 +258,297 @@ pub fn classify_mysql_marker(
 /// Whether the state lists exactly this copy. Together with `plan`, which never
 /// lets a foreign target reach the state, that makes an unmarked target ours.
 pub fn is_registered(previous: &[DatabaseCopy], copy: &DatabaseCopy) -> bool {
-    previous.contains(copy)
+    // Without `derived`: editing the patterns must not disown a copy that a
+    // reset left without its marker.
+    previous.iter().any(|p| {
+        p.service == copy.service
+            && p.source == copy.source
+            && p.source_db == copy.source_db
+            && p.target == copy.target
+    })
 }
 
 /// A state file can be stale or edited, so an unmarked target also has to carry
 /// the name wt would give this source database in this app of this worktree.
 pub fn has_own_name(copy: &DatabaseCopy, project: &str, slug: &str, app: Option<&AppName>) -> bool {
-    target_name(project, slug, app, &copy.source_db) == copy.target
+    let Ok(patterns) = stored_patterns(copy) else {
+        return false;
+    };
+    let reserve = patterns.iter().map(Derived::reserve).max().unwrap_or(0);
+    target_name_within(project, slug, app, &copy.source_db, reserve) == copy.target
+}
+
+// ---------------------------------------------------------------------------
+// Derived databases
+// ---------------------------------------------------------------------------
+
+/// Bytes a `*` reserves in its copy's name: room for a worker number.
+const STAR_RESERVE: usize = 4;
+/// The most a copy's derived patterns may reserve, so its hashed name fits.
+pub const MAX_RESERVE: usize = 20;
+
+/// A `derived` pattern split around its copy's name: fixed text, the copy's
+/// name, then text in which each `*` is one or more of `[a-z0-9_]`. A `*` only
+/// ever follows the name, so every match starts with fixed text and the name,
+/// which carries the project and the slug.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Derived {
+    prefix: String,
+    suffix: String,
+}
+
+impl Derived {
+    pub fn new(prefix: &str, suffix: &str) -> Result<Derived> {
+        if prefix.is_empty() && suffix.is_empty() {
+            bail!("it names the copy itself; add the text the app puts around it");
+        }
+        if prefix.contains('*') {
+            bail!("a * may only follow the copy's name");
+        }
+        // Copies are all `wt_…`: such a prefix could spell another copy's name.
+        if prefix.starts_with("wt_") {
+            bail!("the text before the copy's name must not start with wt_");
+        }
+        if let Some(c) = prefix
+            .chars()
+            .chain(suffix.chars())
+            .find(|c| !(is_word(*c) || *c == '*'))
+        {
+            bail!("{c:?} is not allowed; use [a-z0-9_] and *");
+        }
+        let derived = Derived {
+            prefix: prefix.to_string(),
+            suffix: suffix.to_string(),
+        };
+        if derived.reserve() > MAX_RESERVE {
+            bail!(
+                "it needs {} bytes of the copy's name (a * counts {STAR_RESERVE}); at most {MAX_RESERVE}",
+                derived.reserve()
+            );
+        }
+        Ok(derived)
+    }
+
+    /// A pattern as the state file stores it. The file can be edited, so it is
+    /// held to the same rules as the config.
+    pub fn parse(pattern: &str, target: &str) -> Result<Derived> {
+        if target.is_empty() || pattern.matches(target).count() != 1 {
+            bail!("derived pattern {pattern:?} must hold {target:?} exactly once");
+        }
+        let (prefix, suffix) = pattern.split_once(target).expect("held once");
+        Derived::new(prefix, suffix)
+            .with_context(|| format!("derived pattern {pattern:?} of {target}"))
+    }
+
+    /// Bytes the copy's name must leave free for the longest likely match.
+    pub fn reserve(&self) -> usize {
+        self.prefix.len()
+            + self.suffix.len()
+            + self.suffix.matches('*').count() * (STAR_RESERVE - 1)
+    }
+
+    pub fn resolve(&self, target: &str) -> String {
+        format!("{}{target}{}", self.prefix, self.suffix)
+    }
+
+    pub fn matches(&self, target: &str, name: &str) -> bool {
+        name.strip_prefix(self.prefix.as_str())
+            .and_then(|rest| rest.strip_prefix(target))
+            .is_some_and(|rest| glob(self.suffix.as_bytes(), rest.as_bytes()))
+    }
+}
+
+/// The patterns that follow each source database: `{database}` the first,
+/// `{database:<source>}` its own.
+pub fn derived_by_source(
+    patterns: &[DerivedPattern],
+    databases: &[String],
+) -> BTreeMap<String, Vec<Derived>> {
+    databases
+        .iter()
+        .enumerate()
+        .map(|(i, db)| {
+            let own = patterns
+                .iter()
+                .filter(|p| match &p.source {
+                    Some(source) => source == db,
+                    None => i == 0,
+                })
+                .map(|p| p.parts.clone())
+                .collect();
+            (db.clone(), own)
+        })
+        .collect()
+}
+
+/// The names a copy's stored patterns match, in order, leaving out every
+/// copy and source of the worktree (`reserved`).
+fn derived_candidates(
+    copy: &DatabaseCopy,
+    names: &[String],
+    reserved: &BTreeSet<String>,
+    others: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    let patterns = stored_patterns(copy)?;
+    let mut out = Vec::new();
+    for name in names {
+        if reserved.contains(name) || !patterns.iter().any(|p| p.matches(&copy.target, name)) {
+            continue;
+        }
+        // Another worktree's copy, or a name made from one: names can collide
+        // across projects, and these carry no marker to tell.
+        if let Some(other) = others.iter().find(|other| name.contains(other.as_str())) {
+            eprintln!(
+                "warning: keeping {name}: it matches a derived pattern of {} but holds {other}, a copy another worktree's state lists",
+                copy.target
+            );
+            continue;
+        }
+        out.push(name.clone());
+    }
+    Ok(out)
+}
+
+/// [`derived_candidates`], except that `--force` gets past a stored pattern
+/// that no longer parses: the copy is still dropped, its patterns are not.
+fn derived_or_skip(
+    copy: &DatabaseCopy,
+    names: &[String],
+    reserved: &BTreeSet<String>,
+    others: &BTreeSet<String>,
+    force: bool,
+) -> Result<Vec<String>> {
+    match derived_candidates(copy, names, reserved, others) {
+        Err(e) if force => {
+            eprintln!(
+                "warning: skipping the derived patterns of {}: {e:#}",
+                copy.target
+            );
+            Ok(Vec::new())
+        }
+        other => other,
+    }
+}
+
+/// What `down` does about a copy's derived databases.
+#[derive(Debug, PartialEq, Eq)]
+enum DerivedStep {
+    /// The copy has no patterns: nothing changes from a copy before 0.7.
+    None,
+    /// Another state is unreadable: keep the state for a later `down`.
+    Defer,
+    Scan,
+}
+
+fn derived_step(copy: &DatabaseCopy, others: Option<&BTreeSet<String>>) -> DerivedStep {
+    match others {
+        _ if copy.derived.is_empty() => DerivedStep::None,
+        None => DerivedStep::Defer,
+        Some(_) => DerivedStep::Scan,
+    }
+}
+
+/// Whether a copy's stored patterns may be used at all. They are safe only
+/// because every match holds the copy's name, so that name must be the one wt
+/// gives this worktree: a stale or edited state could name anything. With
+/// `--force` the patterns of such a copy are skipped, never followed.
+fn derived_trusted(copy: &DatabaseCopy, env: &Env, force: bool) -> Result<bool> {
+    if has_own_name(copy, &env.project, &env.slug, env.app.name()) {
+        return Ok(true);
+    }
+    if force {
+        eprintln!(
+            "warning: skipping the derived patterns of {}: it is not the name wt gives {}/{}",
+            copy.target, env.project, env.slug
+        );
+        return Ok(false);
+    }
+    bail!(
+        "{} is not the name wt gives {}/{}, so its derived patterns are not followed; pass --force to drop the rest",
+        copy.target,
+        env.project,
+        env.slug
+    )
+}
+
+/// Whether `down` drops a database a pattern matched. With no marker it is the
+/// app's; with this worktree's it is a copy, left to its own entry; with
+/// someone else's it needs `--force`, like a copy.
+fn drop_derived(name: &str, state: MarkerState, force: bool) -> Result<bool> {
+    match state {
+        MarkerState::Unmarked => Ok(true),
+        MarkerState::Missing => Ok(false),
+        // Not a copy the state lists (those are excluded before), yet marked
+        // as one: an app that cloned a copy with its marker table does that.
+        MarkerState::Reuse | MarkerState::Recreate | MarkerState::Adopt => {
+            eprintln!(
+                "warning: keeping {name}: it matches a derived pattern but carries this worktree's marker; drop it by hand if it is not a copy"
+            );
+            Ok(false)
+        }
+        MarkerState::Foreign if force => Ok(true),
+        MarkerState::Foreign => bail!(
+            "{name} matches a derived pattern but is tagged for someone else; pass --force if it is really yours"
+        ),
+    }
+}
+
+/// Every database of the copy's source instance.
+fn list_databases(copy: &DatabaseCopy, container: &Container) -> Result<Vec<String>> {
+    let out = match service_kind(copy)? {
+        "postgres" => pg_query(
+            container,
+            pg_user(container),
+            "postgres",
+            "SELECT datname FROM pg_database",
+        )?,
+        _ => mysql_query(
+            container,
+            "information_schema",
+            "SELECT schema_name FROM information_schema.schemata",
+        )?,
+    };
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect())
+}
+
+/// The bytes each source's copy keeps free: its largest pattern's reserve.
+pub fn reserves_for(derived: &BTreeMap<String, Vec<Derived>>) -> BTreeMap<String, usize> {
+    derived
+        .iter()
+        .map(|(db, own)| {
+            (
+                db.clone(),
+                own.iter().map(Derived::reserve).max().unwrap_or(0),
+            )
+        })
+        .collect()
+}
+
+/// A copy's patterns as the state file stores them, checked again.
+fn stored_patterns(copy: &DatabaseCopy) -> Result<Vec<Derived>> {
+    copy.derived
+        .iter()
+        .map(|p| Derived::parse(p, &copy.target))
+        .collect()
+}
+
+fn is_word(c: char) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'
+}
+
+fn glob(pattern: &[u8], text: &[u8]) -> bool {
+    match pattern.split_first() {
+        None => text.is_empty(),
+        Some((b'*', rest)) => (1..=text.len())
+            .take_while(|&n| is_word(char::from(text[n - 1])))
+            .any(|n| glob(rest, &text[n..])),
+        Some((c, rest)) => text.first() == Some(c) && glob(rest, &text[1..]),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -735,9 +1050,21 @@ pub fn plan(
         );
     }
     let databases = source_databases(svc, &src.container)?;
-    let targets = targets(&env.project, &env.slug, env.app.name(), &databases)?;
+    let derived = derived_by_source(&svc.derived, &databases);
+    let reserves = reserves_for(&derived);
+    let targets = targets_reserving(
+        &env.project,
+        &env.slug,
+        env.app.name(),
+        &databases,
+        &reserves,
+    )?;
     let mut out = Vec::new();
     for (source_db, target) in targets {
+        let resolved = derived[&source_db]
+            .iter()
+            .map(|d| d.resolve(&target))
+            .collect();
         // A typo or a renamed source must fail here, before the checkout and
         // the state exist, not inside the copy after both were written.
         match svc.kind {
@@ -763,6 +1090,7 @@ pub fn plan(
             source: src.container.name().to_string(),
             source_db,
             target,
+            derived: resolved,
         };
         let state = match state {
             MarkerState::Unmarked if is_registered(previous, &copy) => {
@@ -1144,12 +1472,23 @@ pub fn verify(svc: &Service, src: &ContainerSource, target: &str) -> Result<()> 
 /// Every copy is checked before the first drop, so a refusal leaves them all in
 /// place. Returns false when it had to leave the state alone (source stopped or
 /// gone), so the caller can keep the registry for later.
+/// `others` holds every copy target the other worktrees' states list; `None`
+/// when one of those states could not be read, and then no derived database is
+/// dropped, since one of them could be theirs.
 pub fn drop_all(
     copies: &[(Env, &DatabaseCopy)],
     force: bool,
     protected: &BTreeSet<String>,
+    others: Option<&BTreeSet<String>>,
 ) -> Result<bool> {
     let mut droppable = Vec::new();
+    // Keyed by instance too: a Postgres and a MySQL copy can share a name.
+    let mut derived: BTreeMap<(String, String), (DatabaseCopy, Container)> = BTreeMap::new();
+    let reserved: BTreeSet<String> = copies
+        .iter()
+        .flat_map(|(_, c)| [c.target.clone(), c.source_db.clone()])
+        .chain(protected.iter().cloned())
+        .collect();
     let mut finished = true;
     for (env, copy) in copies {
         let copy = *copy;
@@ -1185,9 +1524,41 @@ pub fn drop_all(
             continue;
         }
         let state = state_of(copy, &container, &env.project, &env.slug)?;
-        if may_drop(state, copy, env, force)? {
+        let drop_copy_too = may_drop(state, copy, env, force)?;
+        // Checked even when the copy is gone: an earlier `down` may have
+        // stopped between the two.
+        let step = derived_step(copy, others);
+        if step == DerivedStep::Defer {
+            // Kept in the state, so a later `down` can finish the job.
+            finished = false;
+        }
+        if let (DerivedStep::Scan, Some(others)) = (step, others)
+            && derived_trusted(copy, env, force)?
+        {
+            let names = list_databases(copy, &container)?;
+            for name in derived_or_skip(copy, &names, &reserved, others, force)? {
+                let entry = DatabaseCopy {
+                    target: name.clone(),
+                    derived: Vec::new(),
+                    ..copy.clone()
+                };
+                let state = state_of(&entry, &container, &env.project, &env.slug)?;
+                if drop_derived(&name, state, force)? {
+                    derived
+                        .entry((copy.source.clone(), name))
+                        .or_insert((entry, container.clone()));
+                }
+            }
+        }
+        if drop_copy_too {
             droppable.push((copy, container));
         }
+    }
+    // Before the copies: if one fails, the copy still in the state brings the
+    // next `down` back to it.
+    for ((_, name), (entry, container)) in &derived {
+        drop_copy(entry, container)?;
+        println!("Dropped database {name}");
     }
     for (copy, container) in droppable {
         drop_copy(copy, &container)?;
@@ -1232,6 +1603,7 @@ mod tests {
             source: "src".into(),
             source_db: source_db.into(),
             target: target.into(),
+            derived: Vec::new(),
         }
     }
 
@@ -1661,6 +2033,7 @@ mod tests {
             source: "old".into(),
             source_db: "app".into(),
             target: "wt_p_s__app".into(),
+            derived: Vec::new(),
         };
         let new = DatabaseCopy {
             source: "new".into(),
@@ -1825,6 +2198,7 @@ mod tests {
             source: "pg".into(),
             source_db: "app".into(),
             target: "wt_p_s__b__app".into(),
+            derived: Vec::new(),
         };
         assert!(has_own_name(&copy, "p", "s", Some(&app("b"))));
         assert!(!has_own_name(&copy, "p", "s", None));
@@ -1857,20 +2231,486 @@ mod tests {
         let copies = vec![(extra, &b), (test_env(), &a)];
         let e = format!(
             "{:#}",
-            drop_all(&copies, true, &BTreeSet::new()).unwrap_err()
+            drop_all(&copies, true, &BTreeSet::new(), None).unwrap_err()
         );
         assert!(e.contains("source database"), "{e}");
         let itself = db("postgres", "app", "app");
         let e = format!(
             "{:#}",
-            drop_all(&[(test_env(), &itself)], true, &BTreeSet::new()).unwrap_err()
+            drop_all(&[(test_env(), &itself)], true, &BTreeSet::new(), None).unwrap_err()
         );
         assert!(e.contains("source database"), "{e}");
         let protected = BTreeSet::from(["wt_p_s__app".to_string()]);
         let e = format!(
             "{:#}",
-            drop_all(&[(test_env(), &a)], true, &protected).unwrap_err()
+            drop_all(&[(test_env(), &a)], true, &protected, None).unwrap_err()
         );
         assert!(e.contains("source database"), "{e}");
+    }
+
+    // ---- Derived databases ----
+
+    #[test]
+    fn derived_star_matches_worker_numbers_after_the_copy() {
+        let d = Derived::new("", "_*").unwrap();
+        assert!(d.matches("wt_p_s__app", "wt_p_s__app_0"));
+        assert!(d.matches("wt_p_s__app", "wt_p_s__app_23"));
+        assert!(d.matches("wt_p_s__app", "wt_p_s__app_x_1"));
+    }
+
+    #[test]
+    fn derived_star_needs_at_least_one_word_character() {
+        let d = Derived::new("", "_*").unwrap();
+        assert!(!d.matches("wt_p_s__app", "wt_p_s__app"));
+        assert!(!d.matches("wt_p_s__app", "wt_p_s__app_"));
+        assert!(!d.matches("wt_p_s__app", "wt_p_s__appx"));
+        assert!(!d.matches("wt_p_s__app", "wt_p_s__app_a-b"));
+        assert!(!d.matches("wt_p_s__app", "wt_p_s__app_A"));
+    }
+
+    #[test]
+    fn derived_never_matches_another_copy_or_a_name_holding_ours_inside() {
+        let d = Derived::new("", "_*").unwrap();
+        assert!(!d.matches("wt_p_s__app", "wt_p_t__app_0"));
+        assert!(!d.matches("wt_p_s__app", "x_wt_p_s__app_0"));
+    }
+
+    #[test]
+    fn derived_prefix_is_fixed_text_before_the_copy() {
+        let d = Derived::new("test_", "").unwrap();
+        assert!(d.matches("wt_p_s__app", "test_wt_p_s__app"));
+        assert!(!d.matches("wt_p_s__app", "test_wt_p_s__app_0"));
+        assert_eq!(d.resolve("wt_p_s__app"), "test_wt_p_s__app");
+    }
+
+    #[test]
+    fn derived_refuses_the_copy_itself() {
+        let e = format!("{:#}", Derived::new("", "").unwrap_err());
+        assert!(e.contains("names the copy itself"), "{e}");
+    }
+
+    #[test]
+    fn derived_refuses_a_star_before_the_copy() {
+        let e = format!("{:#}", Derived::new("*_", "").unwrap_err());
+        assert!(e.contains("only follow the copy"), "{e}");
+    }
+
+    #[test]
+    fn derived_refuses_characters_outside_the_word_set() {
+        for (prefix, suffix) in [
+            ("", "-*"),
+            ("", "_*%"),
+            ("T", ""),
+            ("", "_\0"),
+            ("", "_{x}"),
+        ] {
+            assert!(
+                Derived::new(prefix, suffix).is_err(),
+                "{prefix:?} {suffix:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn derived_reserve_counts_a_star_as_four_bytes() {
+        assert_eq!(Derived::new("", "_*").unwrap().reserve(), 5);
+        assert_eq!(Derived::new("test_", "").unwrap().reserve(), 5);
+        assert_eq!(Derived::new("", "_*_*").unwrap().reserve(), 10);
+    }
+
+    #[test]
+    fn derived_refuses_more_than_the_maximum_reserve() {
+        assert!(Derived::new("", &"_".repeat(MAX_RESERVE)).is_ok());
+        let e = format!(
+            "{:#}",
+            Derived::new("", &"_".repeat(MAX_RESERVE + 1)).unwrap_err()
+        );
+        assert!(e.contains("at most 20"), "{e}");
+    }
+
+    #[test]
+    fn derived_parse_splits_a_stored_pattern_around_its_copy() {
+        let d = Derived::parse("wt_p_s__app_*", "wt_p_s__app").unwrap();
+        assert_eq!(d, Derived::new("", "_*").unwrap());
+    }
+
+    #[test]
+    fn derived_parse_refuses_a_pattern_without_its_copy_once() {
+        assert!(Derived::parse("wt_p_t__app_*", "wt_p_s__app").is_err());
+        assert!(Derived::parse("wt_p_s__appwt_p_s__app_*", "wt_p_s__app").is_err());
+        assert!(Derived::parse("_*", "").is_err());
+        assert!(Derived::parse("*wt_p_s__app", "wt_p_s__app").is_err());
+    }
+
+    #[test]
+    fn names_without_a_reserve_stay_what_wt_0_6_gave() {
+        let cases = [
+            (
+                "feat-x",
+                "platform_development",
+                "wt_platform_feat_x__platform_development",
+            ),
+            (
+                "nielson-eng-8175-show-only-records-the-v",
+                "platform_development",
+                "wt_daa4f2a9__platform_development",
+            ),
+            (
+                "nielson-eng-8175-show-only-records-the-v",
+                "platform_test",
+                "wt_6cd5b30c__platform_test",
+            ),
+            (
+                "abcdefghijklmnopqrstuvwxyz0123",
+                "platform_test",
+                "wt_platform_abcdefghijklmnopqrstuvwxyz0123__platform_test",
+            ),
+        ];
+        for (slug, db, want) in cases {
+            assert_eq!(target_name("platform", slug, None, db), want);
+            assert_eq!(target_name_within("platform", slug, None, db, 0), want);
+        }
+    }
+
+    #[test]
+    fn a_reserve_leaves_room_in_every_name() {
+        for slug in [
+            "feat-x",
+            "abcdefghijklmnopqrstuvwxyz0123",
+            "nielson-eng-8175-show-only-records-the-v",
+        ] {
+            for reserve in [5, 10, MAX_RESERVE] {
+                for app in [None, Some(app("coa-api"))] {
+                    let name = target_name_within(
+                        "platform",
+                        slug,
+                        app.as_ref(),
+                        "platform_test",
+                        reserve,
+                    );
+                    assert!(name.len() <= 63 - reserve, "{name} with {reserve}");
+                    assert_eq!(
+                        name,
+                        target_name_within(
+                            "platform",
+                            slug,
+                            app.as_ref(),
+                            "platform_test",
+                            reserve
+                        )
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_reserve_changes_only_names_that_would_not_fit() {
+        assert_eq!(
+            target_name_within("platform", "feat-x", None, "platform_test", 5),
+            "wt_platform_feat_x__platform_test"
+        );
+        let long = target_name_within(
+            "platform",
+            "abcdefghijklmnopqrstuvwxyz0123",
+            None,
+            "platform_test",
+            10,
+        );
+        assert_ne!(
+            long,
+            "wt_platform_abcdefghijklmnopqrstuvwxyz0123__platform_test"
+        );
+        assert!(
+            long.starts_with("wt_") && long.ends_with("__platform_test"),
+            "{long}"
+        );
+    }
+
+    #[test]
+    fn targets_reserve_only_the_sources_that_ask() {
+        let dbs = vec![
+            "platform_development".to_string(),
+            "platform_test".to_string(),
+        ];
+        let reserves = BTreeMap::from([("platform_test".to_string(), 10)]);
+        let slug = "abcdefghijklmnopqrstuvwxyz0123";
+        let got: BTreeMap<_, _> = targets_reserving("platform", slug, None, &dbs, &reserves)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            got["platform_development"],
+            target_name("platform", slug, None, "platform_development")
+        );
+        assert!(got["platform_test"].len() <= 53);
+    }
+
+    #[test]
+    fn derived_patterns_are_not_part_of_a_copys_identity() {
+        let copy = db("postgres", "app", "wt_p_s__app");
+        let with_patterns = DatabaseCopy {
+            derived: vec!["wt_p_s__app_*".into()],
+            ..copy.clone()
+        };
+        assert!(is_registered(std::slice::from_ref(&copy), &with_patterns));
+        assert!(is_registered(std::slice::from_ref(&with_patterns), &copy));
+    }
+
+    #[test]
+    fn own_name_accounts_for_the_stored_reserve() {
+        let slug = "abcdefghijklmnopqrstuvwxyz0123";
+        let target = target_name_within("platform", slug, None, "platform_test", 10);
+        let copy = DatabaseCopy {
+            service: "postgres".into(),
+            source: "pg".into(),
+            source_db: "platform_test".into(),
+            target: target.clone(),
+            derived: vec![format!("{target}_*_*")],
+        };
+        assert!(has_own_name(&copy, "platform", slug, None));
+        let unreserved = DatabaseCopy {
+            derived: Vec::new(),
+            ..copy.clone()
+        };
+        assert!(!has_own_name(&unreserved, "platform", slug, None));
+        let tampered = DatabaseCopy {
+            derived: vec!["*".into()],
+            ..copy
+        };
+        assert!(!has_own_name(&tampered, "platform", slug, None));
+    }
+
+    #[test]
+    fn derived_patterns_follow_the_primary_or_their_named_source() {
+        let patterns = vec![
+            DerivedPattern {
+                source: None,
+                parts: Derived::new("", "_*").unwrap(),
+            },
+            DerivedPattern {
+                source: Some("test".into()),
+                parts: Derived::new("", "_*_*").unwrap(),
+            },
+        ];
+        let dbs = vec!["dev".to_string(), "test".to_string(), "cache".to_string()];
+        let per = derived_by_source(&patterns, &dbs);
+        assert_eq!(per["dev"], vec![Derived::new("", "_*").unwrap()]);
+        assert_eq!(per["test"], vec![Derived::new("", "_*_*").unwrap()]);
+        assert!(per["cache"].is_empty());
+    }
+
+    #[test]
+    fn derived_candidates_are_matches_that_are_neither_copies_nor_sources() {
+        let copy = DatabaseCopy {
+            derived: vec!["wt_p_s__test_*".into()],
+            ..db("postgres", "test", "wt_p_s__test")
+        };
+        let names = [
+            "wt_p_s__test",
+            "wt_p_s__test_0",
+            "wt_p_s__test_12",
+            "wt_p_s__test_cache",
+            "wt_p_s__testx",
+            "wt_p_s__test_a-b",
+            "wt_p_t__test_0",
+            "test",
+        ]
+        .map(String::from);
+        let reserved = BTreeSet::from(["wt_p_s__test_cache".to_string(), "test".to_string()]);
+        assert_eq!(
+            derived_candidates(&copy, &names, &reserved, &BTreeSet::new()).unwrap(),
+            ["wt_p_s__test_0", "wt_p_s__test_12"]
+        );
+    }
+
+    #[test]
+    fn derived_candidates_refuse_a_tampered_pattern() {
+        let copy = DatabaseCopy {
+            derived: vec!["*".into()],
+            ..db("postgres", "test", "wt_p_s__test")
+        };
+        assert!(
+            derived_candidates(
+                &copy,
+                &["anything".to_string()],
+                &BTreeSet::new(),
+                &BTreeSet::new()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_derived_database_is_dropped_only_without_a_marker_or_with_force() {
+        assert!(drop_derived("x", MarkerState::Unmarked, false).unwrap());
+        for ours in [
+            MarkerState::Reuse,
+            MarkerState::Recreate,
+            MarkerState::Adopt,
+            MarkerState::Missing,
+        ] {
+            assert!(!drop_derived("x", ours, false).unwrap());
+            assert!(!drop_derived("x", ours, true).unwrap());
+        }
+        let e = format!(
+            "{:#}",
+            drop_derived("x", MarkerState::Foreign, false).unwrap_err()
+        );
+        assert!(e.contains("--force"), "{e}");
+        assert!(drop_derived("x", MarkerState::Foreign, true).unwrap());
+    }
+
+    #[test]
+    fn derived_candidates_skip_names_holding_another_worktrees_copy() {
+        // `platform` + `coa-x` and `platform-coa` + `x` give the same prefix.
+        let copy = DatabaseCopy {
+            derived: vec!["wt_platform_coa_x__app_*".into()],
+            ..db("postgres", "app", "wt_platform_coa_x__app")
+        };
+        let names = [
+            "wt_platform_coa_x__app_0",
+            "wt_platform_coa_x__app_test",
+            "wt_platform_coa_x__app_test_3",
+        ]
+        .map(String::from);
+        let others = BTreeSet::from(["wt_platform_coa_x__app_test".to_string()]);
+        assert_eq!(
+            derived_candidates(&copy, &names, &BTreeSet::new(), &others).unwrap(),
+            ["wt_platform_coa_x__app_0"]
+        );
+    }
+
+    #[test]
+    fn a_broken_stored_pattern_refuses_down_unless_forced() {
+        let copy = DatabaseCopy {
+            derived: vec!["*".into()],
+            ..db("postgres", "test", "wt_p_s__test")
+        };
+        let names = ["wt_p_s__test_0".to_string()];
+        let none = BTreeSet::new();
+        assert!(derived_or_skip(&copy, &names, &none, &none, false).is_err());
+        assert!(
+            derived_or_skip(&copy, &names, &none, &none, true)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_copy_at_another_target_is_not_registered() {
+        let copy = db("postgres", "app", "wt_p_s__app");
+        let elsewhere = DatabaseCopy {
+            target: "wt_p_s__app_old".into(),
+            ..copy.clone()
+        };
+        assert!(!is_registered(std::slice::from_ref(&elsewhere), &copy));
+    }
+
+    #[test]
+    fn own_name_uses_the_largest_stored_reserve() {
+        let slug = "abcdefghijklmnopqrstuvwxyz0123";
+        let target = target_name_within("platform", slug, None, "platform_test", 10);
+        let copy = DatabaseCopy {
+            service: "postgres".into(),
+            source: "pg".into(),
+            source_db: "platform_test".into(),
+            target: target.clone(),
+            derived: vec![format!("{target}_*"), format!("{target}_*_*")],
+        };
+        assert!(has_own_name(&copy, "platform", slug, None));
+    }
+
+    #[test]
+    fn a_tampered_pattern_disowns_even_a_name_that_needs_no_reserve() {
+        let copy = DatabaseCopy {
+            derived: vec!["*".into()],
+            ..db("postgres", "app", "wt_p_s__app")
+        };
+        assert_eq!(target_name("p", "s", None, "app"), "wt_p_s__app");
+        assert!(!has_own_name(&copy, "p", "s", None));
+    }
+
+    #[test]
+    fn reserves_follow_the_largest_pattern_of_each_source() {
+        let patterns = vec![
+            DerivedPattern {
+                source: Some("test".into()),
+                parts: Derived::new("", "_*").unwrap(),
+            },
+            DerivedPattern {
+                source: Some("test".into()),
+                parts: Derived::new("", "_*_*").unwrap(),
+            },
+        ];
+        let dbs = vec!["dev".to_string(), "test".to_string()];
+        assert_eq!(
+            reserves_for(&derived_by_source(&patterns, &dbs)),
+            BTreeMap::from([("dev".to_string(), 0), ("test".to_string(), 10)])
+        );
+    }
+
+    #[test]
+    fn derived_refuses_a_prefix_that_could_name_another_copy() {
+        let e = format!("{:#}", Derived::new("wt_p_", "").unwrap_err());
+        assert!(e.contains("wt_"), "{e}");
+        assert!(Derived::new("test_", "").is_ok());
+    }
+
+    #[test]
+    fn derived_patterns_count_only_on_a_copy_with_its_own_name() {
+        let ours = DatabaseCopy {
+            derived: vec!["wt_p_s__app_*".into()],
+            ..db("postgres", "app", "wt_p_s__app")
+        };
+        assert!(derived_trusted(&ours, &test_env(), false).unwrap());
+        let edited = DatabaseCopy {
+            derived: vec!["shop_*".into()],
+            ..db("postgres", "app", "shop")
+        };
+        let e = format!(
+            "{:#}",
+            derived_trusted(&edited, &test_env(), false).unwrap_err()
+        );
+        assert!(e.contains("--force"), "{e}");
+        assert!(!derived_trusted(&edited, &test_env(), true).unwrap());
+    }
+
+    #[test]
+    fn a_reserve_also_shortens_a_hashed_name_with_a_long_source() {
+        let db = "a_source_database_whose_name_alone_is_fifty_five_bytes_";
+        assert_eq!(db.len(), 55);
+        for reserve in [5, MAX_RESERVE] {
+            let name = target_name_within("platform", "feat-x", None, db, reserve);
+            assert!(name.len() <= 63 - reserve, "{name} with {reserve}");
+        }
+    }
+
+    #[test]
+    fn derived_candidates_never_include_a_source_or_protected_name() {
+        let copy = DatabaseCopy {
+            derived: vec!["wt_p_s__app_*".into()],
+            ..db("postgres", "app", "wt_p_s__app")
+        };
+        let names = ["wt_p_s__app_1", "wt_p_s__app_2", "wt_p_s__app_3"].map(String::from);
+        let reserved = BTreeSet::from(["wt_p_s__app_1".to_string(), "wt_p_s__app_2".to_string()]);
+        assert_eq!(
+            derived_candidates(&copy, &names, &reserved, &BTreeSet::new()).unwrap(),
+            ["wt_p_s__app_3"]
+        );
+    }
+
+    #[test]
+    fn only_a_copy_with_patterns_is_scanned_and_an_unknown_registry_defers_it() {
+        let plain = db("postgres", "app", "wt_p_s__app");
+        let with = DatabaseCopy {
+            derived: vec!["wt_p_s__app_*".into()],
+            ..plain.clone()
+        };
+        let others = BTreeSet::new();
+        assert_eq!(derived_step(&plain, Some(&others)), DerivedStep::None);
+        assert_eq!(derived_step(&plain, None), DerivedStep::None);
+        assert_eq!(derived_step(&with, Some(&others)), DerivedStep::Scan);
+        assert_eq!(derived_step(&with, None), DerivedStep::Defer);
     }
 }

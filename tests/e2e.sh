@@ -714,6 +714,85 @@ grep -q 'was not created by wt' "$WORK/foreign.log" || fail "wrong foreign error
 [ ! -e "$WORK/root/db-foreign" ] || fail "worktree created on foreign refusal"
 pg "drop database wt_wte2e_db_foreign__app"
 
+step "database mode: down drops the databases the app derived from a copy, and nothing else"
+cat >.wt.toml <<EOF
+root = "$WORK/root"
+
+[services.postgres]
+mode = "database"
+databases = ["app", "app_cache"]
+derived = ["{database:app_cache}_*"]
+env = { DATABASE_URL = "postgres://app:app@127.0.0.1:{port}/{database}" }
+EOF
+"$WT" up db/derived >"$WORK/derived-up.log" 2>&1 || fail "derived up: $(cat "$WORK/derived-up.log")"
+DC=wt_wte2e_db_derived__app_cache
+grep -qF "derived = [\"${DC}_*\"]" "$STATE_DIR/db-derived.toml" || fail "state does not keep the pattern"
+# What the app would create from the copy's name, plus look-alikes that must stay.
+for db in "${DC}_0" "${DC}_12" "${DC}x" "${DC}_a-b" wt_wte2e_db_derived__app_0 wt_wte2e_db_other__app_cache_0; do
+  pg "create database \"$db\"" >/dev/null
+done
+# Another project's state lists a copy whose name extends ours: never ours to drop.
+mkdir -p "$XDG_STATE_HOME/wt/wte2e-other"
+printf '[[databases]]\nservice = "postgres"\nsource = "%s"\nsource_db = "app"\ntarget = "%s_7"\n' \
+  "$PROJECT-postgres-1" "$DC" >"$XDG_STATE_HOME/wt/wte2e-other/x.toml"
+pg "create database ${DC}_7" >/dev/null
+pg "create database \"${DC}_\"" >/dev/null
+# Matches the pattern but carries another worktree's marker.
+pg "create database ${DC}_99" >/dev/null
+pg "comment on database ${DC}_99 is 'wt.project=wte2e;wt.slug=someone-else;wt.complete=1'" >/dev/null
+if "$WT" down db/derived --yes >"$WORK/derived-down.log" 2>&1; then fail "down dropped a database tagged for someone else"; fi
+grep -qF "and the databases matching ${DC}_*" "$WORK/derived-down.log" || fail "down did not show the pattern"
+grep -q 'tagged for someone else' "$WORK/derived-down.log" || fail "wrong refusal: $(cat "$WORK/derived-down.log")"
+[ "$(pg "select count(*) from pg_database where datname in ('${DC}_0', '${DC}_12', '${DC}_99', '${DC}', 'wt_wte2e_db_derived__app')")" = 5 ] ||
+  fail "a refused down dropped something"
+"$WT" down db/derived --yes --force >"$WORK/derived-force.log" 2>&1 || fail "forced down: $(cat "$WORK/derived-force.log")"
+grep -qF "keeping ${DC}_7: it matches a derived pattern" "$WORK/derived-force.log" || fail "no warning for the name another state holds"
+for gone in "${DC}_0" "${DC}_12" "${DC}_99" "$DC" wt_wte2e_db_derived__app; do
+  [ "$(pg "select count(*) from pg_database where datname = '$gone'")" = 0 ] || fail "$gone was not dropped"
+done
+for kept in "${DC}x" "${DC}_a-b" "${DC}_" "${DC}_7" wt_wte2e_db_derived__app_0 wt_wte2e_db_other__app_cache_0 app app_cache; do
+  [ "$(pg "select count(*) from pg_database where datname = '$kept'")" = 1 ] || fail "$kept was dropped"
+done
+for db in "${DC}x" "${DC}_a-b" "${DC}_" "${DC}_7" wt_wte2e_db_derived__app_0 wt_wte2e_db_other__app_cache_0; do
+  pg "drop database \"$db\"" >/dev/null
+done
+rm -rf "$XDG_STATE_HOME/wt/wte2e-other"
+[ ! -e "$STATE_DIR/db-derived.toml" ] || fail "state left after down"
+
+step "database mode: a long slug leaves room in the copy's name for derived databases"
+LONG=db/derived-reserve-with-a-long-branch-name
+"$WT" up "$LONG" >"$WORK/derived-long.log" 2>&1 || fail "long up: $(cat "$WORK/derived-long.log")"
+LONG_TARGET="$(sed -n 's/^target = "\(.*app_cache\)"$/\1/p' "$STATE_DIR/db-derived-reserve-with-a-long-branch-na.toml")"
+[ -n "$LONG_TARGET" ] || fail "no app_cache copy in the long state"
+[ "${#LONG_TARGET}" -le 58 ] || fail "$LONG_TARGET leaves no room for _* (${#LONG_TARGET} bytes)"
+[ "$(pg "select count(*) from pg_database where datname = '$LONG_TARGET'")" = 1 ] || fail "long copy missing"
+pg "create database ${LONG_TARGET}_23" >/dev/null
+# An unreadable state could list the derived database's real owner: nothing derived is dropped, and the state stays.
+mkdir -p "$XDG_STATE_HOME/wt/wte2e-broken"
+echo 'not = [toml' >"$XDG_STATE_HOME/wt/wte2e-broken/x.toml"
+"$WT" down "$LONG" --yes >"$WORK/derived-broken.log" 2>&1 || fail "broken-state down: $(cat "$WORK/derived-broken.log")"
+grep -q 'is unreadable, so no derived database is dropped' "$WORK/derived-broken.log" || fail "no unreadable-state warning"
+[ "$(pg "select count(*) from pg_database where datname = '${LONG_TARGET}_23'")" = 1 ] || fail "derived dropped despite an unreadable state"
+[ -e "$STATE_DIR/db-derived-reserve-with-a-long-branch-na.toml" ] || fail "state removed while derived databases were skipped"
+rm -rf "$XDG_STATE_HOME/wt/wte2e-broken"
+"$WT" down "$LONG" --yes >"$WORK/derived-long-down.log" 2>&1 || fail "long down: $(cat "$WORK/derived-long-down.log")"
+[ ! -e "$STATE_DIR/db-derived-reserve-with-a-long-branch-na.toml" ] || fail "state left after the second down"
+[ "$(pg "select count(*) from pg_database where datname in ('$LONG_TARGET', '${LONG_TARGET}_23')")" = 0 ] || fail "long copy or its derived database left"
+
+step "database mode: an edited state cannot point derived patterns at someone else's databases"
+"$WT" up db/edited >"$WORK/edited-up.log" 2>&1 || fail "edited up: $(cat "$WORK/edited-up.log")"
+printf '\n[[databases]]\nservice = "postgres"\nsource = "%s"\nsource_db = "app"\ntarget = "shop"\nderived = ["shop_*"]\n' \
+  "$PROJECT-postgres-1" >>"$STATE_DIR/db-edited.toml"
+pg "create database shop_1" >/dev/null
+if "$WT" down db/edited --yes >"$WORK/edited-down.log" 2>&1; then fail "down followed the patterns of a copy that is not ours"; fi
+grep -q 'is not the name wt gives' "$WORK/edited-down.log" || fail "wrong refusal: $(cat "$WORK/edited-down.log")"
+[ "$(pg "select count(*) from pg_database where datname in ('shop_1', 'wt_wte2e_db_edited__app_cache')")" = 2 ] || fail "a refused down dropped something"
+"$WT" down db/edited --yes --force >"$WORK/edited-force.log" 2>&1 || fail "forced edited down: $(cat "$WORK/edited-force.log")"
+grep -q 'skipping the derived patterns of shop' "$WORK/edited-force.log" || fail "no skip warning under --force"
+[ "$(pg "select count(*) from pg_database where datname = 'shop_1'")" = 1 ] || fail "--force followed the patterns of a copy that is not ours"
+[ "$(pg "select count(*) from pg_database where datname = 'wt_wte2e_db_edited__app_cache'")" = 0 ] || fail "the real copy was not dropped"
+pg "drop database shop_1" >/dev/null
+
 step "database mode: a source without a published port is refused"
 cat >.wt.toml <<EOF
 root = "$WORK/root"

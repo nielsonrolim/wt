@@ -3,7 +3,7 @@
 //! the registry that stops two worktrees created while neither server runs
 //! from both being handed the same web port.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -49,6 +49,10 @@ pub struct DatabaseCopy {
     pub source: String,
     pub source_db: String,
     pub target: String,
+    /// The `derived` patterns that follow this copy, resolved to its name:
+    /// what `down` drops with it, whatever the config says by then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived: Vec<String>,
 }
 
 fn dir() -> PathBuf {
@@ -240,6 +244,62 @@ pub fn claimed_ports() -> HashSet<u16> {
     ports
 }
 
+/// Every copy target another worktree's state lists, in any project, and the
+/// state files that could not be read. Two projects can give one name
+/// (`platform` + `coa-x`, `platform-coa` + `x`), so a name alone never proves
+/// which worktree a database belongs to.
+pub fn other_targets(project: &str, slug: &str) -> (BTreeSet<String>, Vec<PathBuf>) {
+    other_targets_in(&dir(), project, slug)
+}
+
+fn other_targets_in(dir: &Path, project: &str, slug: &str) -> (BTreeSet<String>, Vec<PathBuf>) {
+    let own = dir.join(project).join(format!("{slug}.toml"));
+    let mut targets = BTreeSet::new();
+    let mut unreadable = Vec::new();
+    // Anything that cannot be listed may hide a state, so it counts as
+    // unreadable; only a missing state directory means there are none.
+    let projects = match fs::read_dir(dir) {
+        Ok(projects) => projects,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (targets, unreadable),
+        Err(_) => return (targets, vec![dir.to_path_buf()]),
+    };
+    for project in projects {
+        let Ok(project) = project else {
+            unreadable.push(dir.to_path_buf());
+            continue;
+        };
+        let files = match fs::read_dir(project.path()) {
+            Ok(files) => files,
+            Err(_) if !project.path().is_dir() => continue,
+            Err(_) => {
+                unreadable.push(project.path());
+                continue;
+            }
+        };
+        for file in files {
+            let Ok(file) = file else {
+                unreadable.push(project.path());
+                continue;
+            };
+            let file = file.path();
+            if !is_state_file(&file) || file == own {
+                continue;
+            }
+            match load_strict_from(&file) {
+                Ok(state) => targets.extend(
+                    std::iter::once(&state.default)
+                        .chain(state.apps.values())
+                        .flat_map(|a| a.databases.iter().map(|c| c.target.clone())),
+                ),
+                Err(_) => unreadable.push(file),
+            }
+        }
+    }
+    unreadable.sort();
+    unreadable.dedup();
+    (targets, unreadable)
+}
+
 pub fn slugs(project: &str) -> Vec<String> {
     let Ok(files) = fs::read_dir(dir().join(project)) else {
         return Vec::new();
@@ -270,6 +330,7 @@ mod tests {
                     source: "myapp-postgres-1".into(),
                     source_db: "app".into(),
                     target: "wt_myapp_feat_x__app".into(),
+                    derived: Vec::new(),
                 }],
             },
             apps: BTreeMap::new(),
@@ -299,12 +360,14 @@ mod tests {
                         source: "myapp-postgres-1".into(),
                         source_db: "app".into(),
                         target: "wt_myapp_feat_x__app".into(),
+                        derived: Vec::new(),
                     },
                     DatabaseCopy {
                         service: "postgres".into(),
                         source: "myapp-postgres-1".into(),
                         source_db: "app_cache".into(),
                         target: "wt_myapp_feat_x__app_cache".into(),
+                        derived: Vec::new(),
                     },
                 ],
                 ..AppState::default()
@@ -343,6 +406,7 @@ target = "wt_myapp_feat_x__app_cache"
             source: "coa-api-postgres-1".into(),
             source_db: "coa".into(),
             target: target.into(),
+            derived: Vec::new(),
         }
     }
 
@@ -462,5 +526,91 @@ target = "wt_myapp_feat_x__app_cache"
         ] {
             assert!(!is_state_file(Path::new(other)), "{other}");
         }
+    }
+
+    #[test]
+    fn a_copy_without_derived_reads_and_writes_as_in_0_6() {
+        let text = "[[databases]]\nservice = \"postgres\"\nsource = \"pg\"\nsource_db = \"app\"\ntarget = \"t\"\n";
+        let state: State = toml::from_str(text).unwrap();
+        assert!(state.default.databases[0].derived.is_empty());
+        assert_eq!(toml::to_string(&state).unwrap(), text);
+    }
+
+    #[test]
+    fn derived_patterns_are_kept_with_their_copy() {
+        let mut state = State::default();
+        state.default.databases.push(DatabaseCopy {
+            derived: vec!["t_*".into()],
+            ..copy("t")
+        });
+        let text = toml::to_string(&state).unwrap();
+        assert!(text.contains("derived = [\"t_*\"]"), "{text}");
+        assert_eq!(toml::from_str::<State>(&text).unwrap(), state);
+    }
+
+    #[test]
+    fn other_targets_lists_every_other_worktrees_copies_of_any_project() {
+        let dir = std::env::temp_dir().join(format!("wt-other-targets-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("platform")).unwrap();
+        fs::create_dir_all(dir.join("platform-coa")).unwrap();
+        let mut mine = State::default();
+        mine.default.databases.push(copy("wt_platform_coa_x__app"));
+        fs::write(
+            dir.join("platform/coa-x.toml"),
+            toml::to_string(&mine).unwrap(),
+        )
+        .unwrap();
+        let mut theirs = State::default();
+        theirs
+            .default
+            .databases
+            .push(copy("wt_platform_coa_x__app_test"));
+        theirs.raw_apps_mut().insert(
+            "api".into(),
+            AppState {
+                databases: vec![copy("wt_platform_coa_x__api__db")],
+                ..AppState::default()
+            },
+        );
+        fs::write(
+            dir.join("platform-coa/x.toml"),
+            toml::to_string(&theirs).unwrap(),
+        )
+        .unwrap();
+
+        let (targets, unreadable) = other_targets_in(&dir, "platform", "coa-x");
+        assert_eq!(
+            targets,
+            BTreeSet::from([
+                "wt_platform_coa_x__api__db".to_string(),
+                "wt_platform_coa_x__app_test".to_string(),
+            ])
+        );
+        assert!(unreadable.is_empty());
+
+        fs::write(dir.join("platform-coa/broken.toml"), "not = [toml").unwrap();
+        let (_, unreadable) = other_targets_in(&dir, "platform", "coa-x");
+        assert_eq!(unreadable, vec![dir.join("platform-coa/broken.toml")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unlistable_project_folder_counts_as_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("wt-other-unlistable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let locked = dir.join("platform-coa");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("x.toml"), "").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let listable = fs::read_dir(&locked).is_ok();
+        let (_, unreadable) = other_targets_in(&dir, "platform", "coa-x");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        if listable {
+            return; // running as root: permissions do not apply
+        }
+        assert_eq!(unreadable, vec![locked]);
     }
 }

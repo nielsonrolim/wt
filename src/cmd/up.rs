@@ -907,9 +907,21 @@ fn warn_kept(plan: &AppUp) {
         let key = key_pointing_at(&file, &copy.target)
             .map(|key| format!("; {key} in {} still points at it", app.app.env_file))
             .unwrap_or_default();
+        let still_listed = app
+            .services
+            .iter()
+            .any(|svc| svc.kind.name() == copy.service && svc.databases.contains(&copy.source_db));
+        let why = if still_listed {
+            format!(
+                "its name changed with {prefix}services.{}.derived",
+                copy.service
+            )
+        } else {
+            format!("no longer in {prefix}services.{}.databases", copy.service)
+        };
         eprintln!(
-            "warning: keeping {} (no longer in {prefix}services.{}.databases){} (wt down {} removes it)",
-            copy.target, copy.service, key, env.slug
+            "warning: keeping {} ({why}){} (wt down {} removes it)",
+            copy.target, key, env.slug
         );
     }
 }
@@ -1261,12 +1273,14 @@ mod tests {
                 source: "wte2e-postgres-1".into(),
                 source_db: "app".into(),
                 target: "wt_wte2e_db_legacy2__app".into(),
+                derived: Vec::new(),
             },
             DatabaseCopy {
                 service: "postgres".into(),
                 source: "wte2e-postgres-1".into(),
                 source_db: "app_cache".into(),
                 target: "wt_wte2e_db_legacy2__app_cache".into(),
+                derived: Vec::new(),
             },
         ]
     }
@@ -1431,6 +1445,7 @@ mod tests {
                                 source: container.into(),
                                 source_db: source_db.to_string(),
                                 target: target.to_string(),
+                                derived: Vec::new(),
                             },
                             MarkerState::Missing,
                         )
@@ -1689,6 +1704,7 @@ mod tests {
                 source: "1f2e3d4c".into(),
                 source_db: "app".into(),
                 target: "t".into(),
+                derived: Vec::new(),
             });
         let lookup = |source: &str| -> Result<Option<String>> {
             Ok(match source {
@@ -1851,6 +1867,7 @@ mod tests {
                 source: "pgb".into(),
                 source_db: "app".into(),
                 target: "t".into(),
+                derived: Vec::new(),
             });
             previous
         };

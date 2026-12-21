@@ -485,6 +485,7 @@ mod tests {
             source: "pg".into(),
             source_db: "app".into(),
             target: target.into(),
+            derived: Vec::new(),
         }
     }
 

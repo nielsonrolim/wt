@@ -11,7 +11,7 @@ use crate::database;
 use crate::docker;
 use crate::project::{self, Env, LABEL_PROJECT, LABEL_SLUG};
 use crate::services::Kind;
-use crate::state::{AppState, DatabaseCopy, State};
+use crate::state::{self, AppState, DatabaseCopy, State};
 use crate::{git, herdr, herdr_app};
 
 pub struct Options {
@@ -89,7 +89,21 @@ pub fn run(slug_arg: Option<&str>, opts: Options) -> Result<()> {
     let dropped = if copies.is_empty() || !docker_ok {
         copies.is_empty()
     } else {
-        database::drop_all(&copies, opts.force, &protected)?
+        // Read only when needed, so an unreadable state of some other
+        // project never warns in a worktree that has no `derived`.
+        let (others, unreadable) = if reads_other_states(&copies) {
+            state::other_targets(&env.project, &env.slug)
+        } else {
+            Default::default()
+        };
+        for file in &unreadable {
+            eprintln!(
+                "warning: {} is unreadable, so no derived database is dropped (one could be its worktree's); the state is kept for a later down",
+                file.display()
+            );
+        }
+        let others = unreadable.is_empty().then_some(&others);
+        database::drop_all(&copies, opts.force, &protected, others)?
     };
 
     for name in &target.containers {
@@ -120,6 +134,12 @@ pub fn run(slug_arg: Option<&str>, opts: Options) -> Result<()> {
         close_app_space(&env.path);
     }
     branch_result
+}
+
+/// Whether any copy has derived patterns, the one thing the other worktrees'
+/// states are read for.
+fn reads_other_states(copies: &[(Env, &DatabaseCopy)]) -> bool {
+    copies.iter().any(|(_, copy)| !copy.derived.is_empty())
 }
 
 fn finish_branch(main: &Path, branch: Option<&str>, delete: bool) -> Result<()> {
@@ -368,6 +388,9 @@ fn describe(env: &Env, target: &Target, copies: &[(Env, &DatabaseCopy)]) {
             "  database {} (source {}, from {}{app})",
             copy.target, copy.source, copy.source_db
         );
+        for pattern in &copy.derived {
+            println!("    and the databases matching {pattern}");
+        }
     }
     if env.path.is_dir() {
         let branch = git::current_branch(&env.path).unwrap_or_else(|| "?".into());
@@ -534,6 +557,7 @@ mod tests {
             source: "pg".into(),
             source_db: "app".into(),
             target: target.into(),
+            derived: Vec::new(),
         };
         let mut state = State::default();
         state.default.databases.push(copy("wt_myapp_feat_x__app"));
@@ -574,6 +598,7 @@ mod tests {
             source: "pg".into(),
             source_db: "app".into(),
             target: target.into(),
+            derived: Vec::new(),
         }
     }
 
@@ -720,5 +745,17 @@ mod tests {
             .map(|(_, c)| c.target.as_str())
             .collect();
         assert_eq!(targets, ["wt_myapp_feat_x__app", "wt_myapp_feat_x__b__app"]);
+    }
+
+    #[test]
+    fn only_a_worktree_with_derived_patterns_reads_the_other_states() {
+        let plain = copy("wt_myapp_feat_x__app");
+        let with = crate::state::DatabaseCopy {
+            derived: vec!["wt_myapp_feat_x__app_*".into()],
+            ..copy("wt_myapp_feat_x__app_test")
+        };
+        let env = Env::new(&two_apps(), "feat-x");
+        assert!(!reads_other_states(&[(env.clone(), &plain)]));
+        assert!(reads_other_states(&[(env.clone(), &plain), (env, &with)]));
     }
 }
