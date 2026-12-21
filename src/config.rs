@@ -174,6 +174,8 @@ struct RawHooks {
     setup: Vec<RawHook>,
     #[serde(default)]
     after_services: Vec<RawHook>,
+    #[serde(default)]
+    before_down: Vec<RawHook>,
 }
 
 /// A hook is an argv, or `{ run = argv, dir = "…" }` to run it somewhere other
@@ -217,6 +219,8 @@ struct HookTable {
 pub struct Hooks {
     pub setup: Vec<Hook>,
     pub after_services: Vec<Hook>,
+    /// Run by `down` after its confirmation, before anything is removed.
+    pub before_down: Vec<Hook>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -944,6 +948,7 @@ fn resolve_hooks(raw: RawHooks, prefix: &str, app_dir: PathBuf) -> Result<Hooks>
     Ok(Hooks {
         setup: phase("setup", raw.setup)?,
         after_services: phase("after_services", raw.after_services)?,
+        before_down: phase("before_down", raw.before_down)?,
     })
 }
 
@@ -1441,6 +1446,39 @@ mod tests {
         assert_eq!(cfg.default.hooks.setup[1].argv, vec!["bun", "install"]);
         assert_eq!(cfg.default.hooks.setup[1].dir, PathBuf::from("."));
         assert_eq!(cfg.default.hooks.after_services.len(), 1);
+    }
+
+    #[test]
+    fn before_down_hooks_resolve_like_the_others() {
+        let cfg = load(
+            r#"
+            [hooks]
+            dir = "apps/web"
+            before_down = [["sh", "-c", "true"], { run = ["x"], dir = "." }]
+            [apps.b]
+            dir = "apps/b"
+            [apps.b.hooks]
+            before_down = [["y"]]
+            "#,
+        )
+        .unwrap();
+        let down = &cfg.default.hooks.before_down;
+        assert_eq!(down[0].argv, vec!["sh", "-c", "true"]);
+        assert_eq!(down[0].dir, PathBuf::from("apps/web"));
+        assert_eq!(down[1].dir, PathBuf::from("."));
+        assert_eq!(
+            cfg.extras[0].hooks.before_down[0].dir,
+            PathBuf::from("apps/b")
+        );
+        let e = err("[hooks]\nbefore_down = [[]]");
+        assert!(
+            e.contains("hooks.before_down[0] is an empty command"),
+            "{e}"
+        );
+        let e = err(
+            "[apps.b]\ndir = \"b\"\n[apps.b.hooks]\nbefore_down = [{ run = [\"x\"], dir = \"../x\" }]",
+        );
+        assert!(e.contains("apps.b.hooks.before_down[0].dir"), "{e}");
     }
 
     #[test]

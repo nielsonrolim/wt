@@ -1135,6 +1135,93 @@ grep -q 'refusing to destroy db-tty without a terminal; pass --yes' "$WORK/tty.l
 [ -e "$STATE_DIR/db-tty.toml" ] || fail "state dropped without confirmation"
 "$WT" down db/tty --yes >/dev/null
 
+step "before_down: runs once per confirmed down, in its dir, with the state's variables, before anything is removed"
+# A script outside the checkout, so its output survives the down; it reads the
+# copy, which proves the hook ran before the drop.
+cat >"$WORK/bd-hook.sh" <<EOF
+if [ -e "$WORK/bd-junk" ]; then touch "\$WT_PATH/junk.txt"; fi
+v="\$(docker exec $PROJECT-postgres-1 psql -qtAX -U app -d "\$WT_POSTGRES_DATABASE" -c 'select v from marker')"
+printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "\$PWD" "\$WT_SLUG" "\$WT_BRANCH" "\$WT_PATH" "\$WT_MAIN_ROOT" "\$WT_APP_DIR" "\$WT_POSTGRES_PORT" "\$WT_POSTGRES_DATABASES" "\$v" >>"$WORK/bd.out"
+EOF
+cat >.wt.toml <<EOF
+root = "$WORK/root"
+
+[services.postgres]
+mode = "database"
+databases = ["app", "app_cache"]
+env = { DATABASE_URL = "postgres://app:app@127.0.0.1:{port}/{database}", CACHE_URL = "postgres://app:app@127.0.0.1:{port}/{database:app_cache}" }
+
+[hooks]
+dir = "apps/web"
+before_down = [["sh", "$WORK/bd-hook.sh"], { run = ["sh", "-c", "test ! -e $WORK/bd-fail"], dir = "." }]
+EOF
+"$WT" up db/hook >/dev/null
+BDH="$WORK/root/db-hook"
+"$WT" down db/hook </dev/null 2>/dev/null && fail "down ran without a terminal"
+[ -e "$WORK/bd.out" ] && fail "before_down ran without a confirmation"
+"$WT" down db/hook --yes >"$WORK/bd-ok.log" 2>&1 || fail "down: $(cat "$WORK/bd-ok.log")"
+[ "$(wc -l <"$WORK/bd.out")" -eq 1 ] || fail "before_down ran $(wc -l <"$WORK/bd.out") times"
+[ "$(cat "$WORK/bd.out")" = "$BDH/apps/web|db-hook|db/hook|$BDH|$REPO|$BDH|$HOST|app=wt_wte2e_db_hook__app,app_cache=wt_wte2e_db_hook__app_cache|cloned" ] ||
+  fail "before_down dir or env: $(cat "$WORK/bd.out")"
+[ "$(pg "select count(*) from pg_database where datname like 'wt_wte2e_db_hook__%'")" = 0 ] || fail "copies left after before_down"
+[ ! -e "$BDH" ] || fail "checkout left after before_down"
+"$WT" down db/hook --yes 2>/dev/null && fail "a second down found something to remove"
+[ "$(wc -l <"$WORK/bd.out")" -eq 1 ] || fail "before_down ran with nothing to remove"
+rm "$WORK/bd.out"
+
+step "before_down: a failing hook removes nothing and names the command"
+"$WT" up db/hook >/dev/null
+touch "$WORK/bd-fail"
+"$WT" down db/hook --yes >"$WORK/bd-fail.log" 2>&1 && fail "down went on after a failing before_down"
+grep -qF "hooks.before_down[1] failed: sh -c test ! -e $WORK/bd-fail" "$WORK/bd-fail.log" || fail "error does not name the command: $(cat "$WORK/bd-fail.log")"
+grep -q 'nothing was removed' "$WORK/bd-fail.log" || fail "error does not say nothing was removed"
+[ "$(pg "select count(*) from pg_database where datname like 'wt_wte2e_db_hook__%'")" = 2 ] || fail "a failing before_down dropped copies"
+[ -d "$BDH" ] || fail "a failing before_down removed the checkout"
+[ -e "$STATE_DIR/db-hook.toml" ] || fail "a failing before_down removed the state"
+
+step "before_down: --force warns and removes everything"
+"$WT" down db/hook --yes --force >"$WORK/bd-force.log" 2>&1 || fail "down --force: $(cat "$WORK/bd-force.log")"
+grep -q 'warning: .*hooks.before_down\[1\] failed' "$WORK/bd-force.log" || fail "no warning for the failing hook"
+[ "$(pg "select count(*) from pg_database where datname like 'wt_wte2e_db_hook__%'")" = 0 ] || fail "--force left copies"
+[ ! -e "$BDH" ] || fail "--force left the checkout"
+[ ! -e "$STATE_DIR/db-hook.toml" ] || fail "--force left the state"
+rm "$WORK/bd-fail" "$WORK/bd.out"
+
+step "before_down: a hook that leaves untracked files in the checkout stops down before anything is removed"
+"$WT" up db/hook >/dev/null
+touch "$WORK/bd-junk"
+"$WT" down db/hook --yes >"$WORK/bd-junk.log" 2>&1 && fail "down went on with a checkout the hook dirtied"
+grep -q 'a before_down hook left changes in the checkout' "$WORK/bd-junk.log" || fail "wrong error: $(cat "$WORK/bd-junk.log")"
+[ "$(pg "select count(*) from pg_database where datname like 'wt_wte2e_db_hook__%'")" = 2 ] || fail "a dirtying hook let down drop copies"
+[ -d "$BDH" ] || fail "a dirtying hook let down remove the checkout"
+[ -e "$STATE_DIR/db-hook.toml" ] || fail "a dirtying hook let down remove the state"
+rm "$WORK/bd-junk" "$BDH/junk.txt"
+"$WT" down db/hook --yes >/dev/null
+rm "$WORK/bd.out"
+
+step "before_down: runs with --keep-checkout, and is skipped with a warning once the checkout is gone"
+"$WT" up db/hook >/dev/null
+"$WT" down db/hook --keep-checkout --yes >/dev/null
+[ "$(wc -l <"$WORK/bd.out")" -eq 1 ] || fail "before_down did not run with --keep-checkout"
+"$WT" up db/hook >/dev/null
+git worktree remove --force "$BDH" >/dev/null
+git worktree prune
+"$WT" down db/hook --yes >"$WORK/bd-gone.log" 2>&1 || fail "down without a checkout: $(cat "$WORK/bd-gone.log")"
+grep -q "warning: $BDH is gone, so the before_down hooks are skipped" "$WORK/bd-gone.log" || fail "no skip warning: $(cat "$WORK/bd-gone.log")"
+[ "$(wc -l <"$WORK/bd.out")" -eq 1 ] || fail "before_down ran without a checkout"
+[ "$(pg "select count(*) from pg_database where datname like 'wt_wte2e_db_hook__%'")" = 0 ] || fail "copies left without a checkout"
+[ ! -e "$STATE_DIR/db-hook.toml" ] || fail "state left without a checkout"
+rm "$WORK/bd.out" "$WORK/bd-hook.sh"
+# The steps below use the config from before this block.
+cat >.wt.toml <<EOF
+root = "$WORK/root"
+
+[services.postgres]
+mode = "database"
+databases = ["app", "app_cache"]
+env = { DATABASE_URL = "postgres://app:app@127.0.0.1:{port}/{database}", CACHE_URL = "postgres://app:app@127.0.0.1:{port}/{database:app_cache}" }
+EOF
+
 step "database mode: two branches with the same slug"
 "$WT" up db/c >/dev/null
 "$WT" up db-c 2>"$WORK/slug.log" && fail "db-c reused db/c's worktree"

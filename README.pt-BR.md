@@ -69,6 +69,7 @@ Proteções:
 - Nunca remove um container de origem nem um volume montado nele.
 - Recusa um checkout com mudanças não commitadas (`--force` passa por cima).
 - Pede confirmação e, depois, sobre o branch. Sem terminal, exige `--yes` (ou `WT_YES=1`), que responde tudo com o padrão: mantém o branch.
+- Roda os hooks `before_down` (veja Hooks) depois dessas respostas e antes da primeira remoção. Um hook que falha para o `down` sem remover nada; com `--force`, a falha vira um aviso e o `down` segue.
 - Só oferece o branch quando o checkout desta worktree vai embora, e o apaga depois que o checkout sumiu. Um branch ainda em checkout em outro lugar — o principal incluído — nunca é tocado.
 - Se o Docker estiver inalcançável, ou a origem parada e você passar `--force`, ou o container de origem tiver sumido, os bancos copiados não podem ser dropados: o `down` remove o checkout mas mantém o arquivo de estado, para uma execução posterior terminar o serviço. Uma origem parada sem `--force` faz o `down` parar com erro. O `wt` nunca inicia a origem.
 
@@ -144,6 +145,7 @@ legacy_names = false        # true: o clone do Postgres é <project>-wt-<slug> e
 # dir = "apps/web"          # onde os hooks rodam, relativo à worktree; padrão: a raiz dela
 setup = []                  # antes dos serviços
 after_services = []         # depois que os serviços estão prontos
+before_down = []            # wt down, depois da confirmação e antes de remover qualquer coisa
 
 # [apps.<nome>]             # outro app de um monorepo; veja "Vários apps num repo"
 # dir = "apps/<nome>"
@@ -253,6 +255,13 @@ Um `dir` vazio, absoluto ou que escapa com `..` é recusado quando o `.wt.toml` 
 Gerenciadores de versão que usam shims (asdf, shims do mise) leem o `.tool-versions` ou o `mise.toml` do `dir` do hook e dos diretórios acima, então já escolhem as versões certas. Um que é ativado pelo shell (`mise activate`, direnv) não: o hook herda o `PATH` e as outras variáveis montadas para o diretório onde você digitou `wt up`. Envolva o comando para ele resolver no `dir` do hook, por exemplo `["mise", "exec", "--", "bundle", "install"]` ou `["direnv", "exec", ".", "bundle", "install"]`. O `mise exec` confia na config que carrega, e a confiança dada no checkout principal vale também para as worktrees dele (a menos que o modo paranoid do mise esteja ligado). O direnv autoriza cada caminho separadamente, então o `.envrc` de uma worktree nova fica bloqueado até um hook como `["direnv", "allow", "."]` rodar antes.
 
 Os hooks recebem no ambiente, do próprio app: `WT_SLUG`, `WT_BRANCH`, `WT_PATH`, `WT_MAIN_ROOT`, `WT_APP` (o nome do app, vazio no app padrão), `WT_APP_DIR` (a pasta dele), `WT_APP_PORT` (a porta web dele), `WT_APP_PORT_<NOME>` de cada app do `.wt.toml` para o qual a worktree tem porta web (`WT_APP_PORT_DEFAULT`, `WT_APP_PORT_COA_API`; um app que nunca subiu não tem) e `WT_POSTGRES_PORT`/`WT_MYSQL_PORT`/`WT_REDIS_PORT` (só dos serviços configurados do próprio app). Em `mode = "database"`, recebem também `WT_POSTGRES_DATABASE`/`WT_MYSQL_DATABASE` (o nome da cópia primária) e `WT_POSTGRES_DATABASES`/`WT_MYSQL_DATABASES` (`origem=alvo,origem=alvo`).
+
+Os hooks `before_down` deixam um projeto limpar o que o app dele criou fora dos serviços que o `wt` gerencia, como um banco por worktree num servidor compartilhado. O `wt down` roda esses hooks depois da confirmação (e da pergunta sobre o branch), antes de remover qualquer cópia, container, volume ou o checkout, também com `--keep-checkout`. Cada app que o `wt up` subiu roda os seus (o app padrão conta quando o estado registra a porta web, os serviços ou as cópias dele, ou quando nenhum outro app subiu; um app padrão sem nada disso, numa worktree em que outro app subiu, é pulado), primeiro o app padrão e depois os outros na ordem do config, no checkout e com as mesmas regras de `dir`. Eles recebem as variáveis acima, montadas a partir do arquivo de estado, com uma diferença: `WT_<SVC>_DATABASE(S)` listam todas as cópias que o estado guarda, inclusive as de um serviço que saiu do config, já que o `down` também remove essas; uma que o estado não tem fica sem valor, e as chaves do env file não são exportadas (leia o arquivo, como o app faz). Um hook que falha para o `down` sem remover nada e mostra o comando; com `--force`, o `down` mostra um aviso e remove o resto mesmo assim; os hooks seguintes do app que falhou são pulados, e os dos outros apps rodam. Eles não rodam quando o `down` recusa antes da confirmação ou não tem nada a remover, e são pulados com um aviso quando o checkout já não existe. Um hook deve escrever fora do checkout ou em caminhos que o git ignora: arquivos não rastreados que ele deixa num checkout que vai sair contam como trabalho não commitado e fazem o `down` parar sem remover nada. Escreva hooks idempotentes: se o `down` falhar depois deles, o próximo `down` roda de novo.
+
+```toml
+[hooks]
+before_down = [["sh", "-c", ". ./.env && bin/drop-test-databases \"$DB_TEST_NAME\""]]
+```
 
 ### Vários apps num repo
 

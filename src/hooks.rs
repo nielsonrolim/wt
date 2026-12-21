@@ -12,20 +12,20 @@ use crate::sh;
 /// first failure aborts. Each dir is checked right before its own hook, so an
 /// earlier hook may create it, and the resolved path is what the hook gets.
 /// `phase` is the phase's key in `.wt.toml` (`hooks.setup`,
-/// `apps.<name>.hooks.setup`) and `config` the file it came from, both named
-/// in the errors.
+/// `apps.<name>.hooks.setup`), named in the errors, and `advice` ends a bad
+/// dir's error ([`up_advice`], [`down_advice`]).
 pub fn run(
     phase: &str,
     hooks: &[Hook],
     root: &Path,
     env: &[(String, String)],
-    config: &Path,
+    advice: &str,
 ) -> Result<()> {
     for (i, hook) in hooks.iter().enumerate() {
         let Some((program, args)) = hook.argv.split_first() else {
             bail!("{phase}[{i}] is an empty command");
         };
-        let cwd = dir(phase, i, hook, root, config)?;
+        let cwd = dir(phase, i, hook, root, advice)?;
         let line = hook.argv.join(" ");
         if hook.dir == Path::new(".") {
             println!("→ {line}");
@@ -94,18 +94,28 @@ pub fn early_notes(
 
 /// The hook's working directory with symlinks resolved: an existing directory
 /// still inside the worktree.
-pub fn dir(phase: &str, i: usize, hook: &Hook, root: &Path, config: &Path) -> Result<PathBuf> {
-    inside(&format!("{phase}[{i}] runs in"), &hook.dir, root, config)
+pub fn dir(phase: &str, i: usize, hook: &Hook, root: &Path, advice: &str) -> Result<PathBuf> {
+    inside(&format!("{phase}[{i}] runs in"), &hook.dir, root, advice)
+}
+
+/// What to do about a bad dir during `wt up`, which keeps the worktree.
+pub fn up_advice(config: &Path) -> String {
+    format!(
+        "fix {} or the checkout and run wt up again; the worktree is kept",
+        config.display()
+    )
+}
+
+/// What to do about a bad dir during `wt down`, whose own error (or warning,
+/// under `--force`) says what happens next.
+pub fn down_advice(config: &Path) -> String {
+    format!("fix {} or the checkout", config.display())
 }
 
 /// `root.join(rel)` with symlinks resolved: an existing directory still
 /// inside the worktree. `subject` opens each error ("hooks.setup[0] runs in",
-/// "apps.b.dir is"), and `config` is the file to fix.
-pub fn inside(subject: &str, rel: &Path, root: &Path, config: &Path) -> Result<PathBuf> {
-    let again = format!(
-        "fix {} or the checkout and run wt up again; the worktree is kept",
-        config.display()
-    );
+/// "apps.b.dir is"), and `again` ends each error with what to do.
+pub fn inside(subject: &str, rel: &Path, root: &Path, again: &str) -> Result<PathBuf> {
     let real_root = root
         .canonicalize()
         .with_context(|| format!("could not resolve the worktree {}", root.display()))?;
@@ -146,7 +156,13 @@ mod tests {
     const CFG: &str = "/cfg/.wt.toml";
 
     fn run(phase: &str, hooks: &[Hook], root: &Path, env: &[(String, String)]) -> Result<()> {
-        super::run(&format!("hooks.{phase}"), hooks, root, env, Path::new(CFG))
+        super::run(
+            &format!("hooks.{phase}"),
+            hooks,
+            root,
+            env,
+            &up_advice(Path::new(CFG)),
+        )
     }
 
     fn hook(argv: &[&str], dir: &str) -> Hook {
@@ -361,7 +377,7 @@ mod tests {
     #[test]
     fn dir_resolves_a_single_hook_with_the_same_rules() {
         let root = scratch("single");
-        let cfg = Path::new(CFG);
+        let cfg = &up_advice(Path::new(CFG));
         let ok = dir(
             "hooks.after_services",
             0,
@@ -467,7 +483,7 @@ mod tests {
                 0,
                 &hook(&["x"], "nope"),
                 &root,
-                Path::new(CFG)
+                &up_advice(Path::new(CFG))
             )
             .unwrap_err()
         );
