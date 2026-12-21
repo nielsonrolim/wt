@@ -85,4 +85,34 @@ mod tests {
         assert_eq!(parse_space_id(json, Path::new("/w/b")), None);
         assert_eq!(parse_space_id("not json", Path::new("/w/a")), None);
     }
+
+    #[test]
+    fn no_spaces_means_no_match() {
+        assert_eq!(parse_space_id(r#"{"spaces": []}"#, Path::new("/w/a")), None);
+        // `spaces` missing altogether is the `serde(default)` case.
+        assert_eq!(parse_space_id("{}", Path::new("/w/a")), None);
+    }
+
+    #[test]
+    fn folder_must_match_the_whole_path() {
+        let json = r#"{"spaces": [{"id": "sp1", "folder": "/w/a"}]}"#;
+        // A trailing slash is the same path; a prefix or a relative one is not.
+        assert_eq!(
+            parse_space_id(json, Path::new("/w/a/")).as_deref(),
+            Some("sp1")
+        );
+        assert_eq!(parse_space_id(json, Path::new("/w")), None);
+        assert_eq!(parse_space_id(json, Path::new("/w/ab")), None);
+        assert_eq!(parse_space_id(json, Path::new("w/a")), None);
+    }
+
+    #[test]
+    fn a_space_without_a_folder_field_parses_as_none() {
+        let json = r#"{"spaces": [{"id": "sp1"}, {"id": "sp2", "folder": "/w/b"}]}"#;
+        assert_eq!(parse_space_id(json, Path::new("/w/a")), None);
+        assert_eq!(
+            parse_space_id(json, Path::new("/w/b")).as_deref(),
+            Some("sp2")
+        );
+    }
 }

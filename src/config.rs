@@ -1308,6 +1308,34 @@ mod tests {
     }
 
     #[test]
+    fn unknown_workspace_names_the_valid_ones() {
+        let err = format!("{:#}", load("workspace = \"tmux\"").unwrap_err());
+        assert!(err.contains("unknown variant `tmux`"), "{err}");
+        for valid in ["herdr", "herdr-app", "git"] {
+            assert!(err.contains(valid), "{err}");
+        }
+    }
+
+    #[test]
+    fn git_and_herdr_share_a_default_root() {
+        let git = load("project = \"plat\"\nworkspace = \"git\"").unwrap();
+        let herdr = load("project = \"plat\"\nworkspace = \"herdr\"").unwrap();
+        assert_eq!(git.root, herdr.root);
+        assert!(herdr.root.ends_with(".herdr/worktrees/plat"));
+    }
+
+    #[test]
+    fn explicit_root_beats_every_workspace_default() {
+        for workspace in ["git", "herdr", "herdr-app"] {
+            let cfg = load(&format!(
+                "project = \"plat\"\nworkspace = \"{workspace}\"\nroot = \"/srv/wt\""
+            ))
+            .unwrap();
+            assert_eq!(cfg.root, PathBuf::from("/srv/wt"), "{workspace}");
+        }
+    }
+
+    #[test]
     fn overrides_win() {
         let cfg = load(
             r#"
