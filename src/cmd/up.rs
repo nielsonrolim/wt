@@ -216,7 +216,7 @@ pub fn run(branch: &str, base: Option<&str>, names: &[String], all: bool) -> Res
             &plan.app.hooks.setup,
             &plan.env.path,
             vars,
-            &config_file,
+            &hooks::up_advice(&config_file),
         )?;
     }
     check_first_after_services(&plans, &config_file)?;
@@ -236,7 +236,7 @@ pub fn run(branch: &str, base: Option<&str>, names: &[String], all: bool) -> Res
             &plan.app.hooks.after_services,
             &plan.env.path,
             vars,
-            &config_file,
+            &hooks::up_advice(&config_file),
         )?;
     }
     report(&worktree, branch, &plans);
@@ -250,7 +250,7 @@ fn check_first_after_services(plans: &[AppUp], config: &Path) -> Result<()> {
     for plan in plans {
         if let Some(first) = plan.app.hooks.after_services.first() {
             let phase = plan.app.id.key("hooks.after_services");
-            hooks::dir(&phase, 0, first, &plan.env.path, config)?;
+            hooks::dir(&phase, 0, first, &plan.env.path, &hooks::up_advice(config))?;
         }
     }
     Ok(())
@@ -596,7 +596,12 @@ fn check_app_dirs_on(
 /// keeps the logical path for what it shows and exports.
 fn check_app_dir(plan: &AppUp, config: &Path) -> Result<PathBuf> {
     let subject = format!("{} is", plan.app.id.key("dir"));
-    hooks::inside(&subject, &plan.app.dir, &plan.env.path, config)
+    hooks::inside(
+        &subject,
+        &plan.app.dir,
+        &plan.env.path,
+        &hooks::up_advice(config),
+    )
 }
 
 /// Starts or copies one app's services and checks they came up.
@@ -965,7 +970,7 @@ fn set_value(values: &mut Vec<(String, String)>, key: String, value: String) {
 }
 
 /// The app's folder in the worktree: the root itself for the default app.
-fn app_root(app: &AppConfig, env: &Env) -> PathBuf {
+pub(super) fn app_root(app: &AppConfig, env: &Env) -> PathBuf {
     if app.dir == Path::new(".") {
         env.path.clone()
     } else {
@@ -1032,7 +1037,7 @@ fn write_env(main: &Path, plan: &AppUp) -> Result<bool> {
 
 /// The env var name for an app's web port: `WT_APP_PORT_<NAME>`, upper case
 /// with `-` as `_`, and `DEFAULT` for the default app.
-fn app_port_var(id: &AppId) -> String {
+pub(super) fn app_port_var(id: &AppId) -> String {
     let name = id.label().unwrap_or("default");
     format!("WT_APP_PORT_{}", name.to_uppercase().replace('-', "_"))
 }
@@ -1040,7 +1045,7 @@ fn app_port_var(id: &AppId) -> String {
 /// The web port of every configured app this worktree has one for, so a hook
 /// can reach another app: an app the config dropped, turned its web port off
 /// or moved out of the recorded port's range is left out.
-fn web_ports(cfg: &Config, state: &State) -> Vec<(AppId, u16)> {
+pub(super) fn web_ports(cfg: &Config, state: &State) -> Vec<(AppId, u16)> {
     cfg.apps()
         .filter(|app| !app.app.port_env.is_empty())
         .filter_map(|app| {

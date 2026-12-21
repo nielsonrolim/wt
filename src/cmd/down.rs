@@ -3,12 +3,13 @@ use std::env;
 use std::io::IsTerminal;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
-use crate::cmd::known_slugs;
-use crate::config::Config;
+use crate::cmd::{known_slugs, up};
+use crate::config::{self, AppConfig, AppId, Config};
 use crate::database;
 use crate::docker;
+use crate::hooks;
 use crate::project::{self, Env, LABEL_PROJECT, LABEL_SLUG};
 use crate::services::Kind;
 use crate::state::{self, AppState, DatabaseCopy, State};
@@ -80,6 +81,12 @@ pub fn run(slug_arg: Option<&str>, opts: Options) -> Result<()> {
         None => false,
     };
 
+    let hooks_ran = before_down(&main, &cfg, &env, &state, branch.as_deref(), opts.force)?;
+    if recheck_dirty(hooks_ran, has_checkout, opts.keep_checkout, opts.force) {
+        check_dirty(&env, false)
+            .context("a before_down hook left changes in the checkout, so nothing was removed")?;
+    }
+
     // Drop the copies before the containers, so a refusal leaves everything
     // intact instead of removing the clones first.
     let protected = protected_databases(&cfg);
@@ -134,6 +141,140 @@ pub fn run(slug_arg: Option<&str>, opts: Options) -> Result<()> {
         close_app_space(&env.path);
     }
     branch_result
+}
+
+/// Every app's `before_down` hooks, in the order `up` runs them, with the
+/// checkout still whole. A failure stops `down` before anything is removed;
+/// `--force` turns it into a warning. Returns whether any hook ran.
+fn before_down(
+    main: &Path,
+    cfg: &Config,
+    env: &Env,
+    state: &State,
+    branch: Option<&str>,
+    force: bool,
+) -> Result<bool> {
+    let apps = hooked_apps(cfg, state);
+    if apps.is_empty() {
+        return Ok(false);
+    }
+    if !env.path.is_dir() {
+        eprintln!(
+            "warning: {} is gone, so the before_down hooks are skipped",
+            env.path.display()
+        );
+        return Ok(false);
+    }
+    let advice = hooks::down_advice(
+        &cfg.path
+            .clone()
+            .unwrap_or_else(|| main.join(config::FILE_NAME)),
+    );
+    let ports = up::web_ports(cfg, state);
+    for app in apps {
+        let app_state = state.app(&app.id).cloned().unwrap_or_default();
+        let vars = hook_env(main, app, env, &app_state, branch, &ports);
+        let phase = app.id.key("hooks.before_down");
+        if let Err(e) = hooks::run(&phase, &app.hooks.before_down, &env.path, &vars, &advice) {
+            if !force {
+                return Err(e.context(
+                    "nothing was removed; fix the hook, or pass --force to remove anyway",
+                ));
+            }
+            eprintln!("warning: {e:#}; removing anyway (--force)");
+        }
+    }
+    Ok(true)
+}
+
+/// Whether to look for uncommitted work again after the hooks, so their
+/// leftovers stop `down` here rather than at `git worktree remove`, after the
+/// copies are gone. Only a checkout on its way out, and `--force` skips it as
+/// it skips the first check.
+fn recheck_dirty(hooks_ran: bool, has_checkout: bool, keep_checkout: bool, force: bool) -> bool {
+    hooks_ran && has_checkout && !keep_checkout && !force
+}
+
+/// The apps whose `before_down` runs, in config order: each one `up`
+/// recorded in the state. The default app always has an entry, so it counts
+/// when `up` saved something in it, or when no extra app has an entry (it is
+/// then the only app `up` could have brought up); `wt up --app b` alone leaves
+/// it out. An app the config dropped has no hooks left to run.
+fn hooked_apps<'a>(cfg: &'a Config, state: &State) -> Vec<&'a AppConfig> {
+    let only_default = state.extras().next().is_none();
+    cfg.apps()
+        .filter(|app| !app.hooks.before_down.is_empty())
+        .filter(|app| match (&app.id, state.app(&app.id)) {
+            (_, None) => false,
+            (AppId::Default, Some(s)) => {
+                only_default
+                    || s.app_port.is_some()
+                    || !s.ports.is_empty()
+                    || !s.databases.is_empty()
+            }
+            (AppId::Extra(_), Some(_)) => true,
+        })
+        .collect()
+}
+
+/// The variables `up` gives its hooks, rebuilt from the state; whatever the
+/// state lacks is left unset.
+fn hook_env(
+    main: &Path,
+    app: &AppConfig,
+    env: &Env,
+    state: &AppState,
+    branch: Option<&str>,
+    web_ports: &[(AppId, u16)],
+) -> Vec<(String, String)> {
+    let mut vars = vec![
+        ("WT_SLUG".to_string(), env.slug.clone()),
+        ("WT_PATH".into(), env.path.display().to_string()),
+        ("WT_MAIN_ROOT".into(), main.display().to_string()),
+        ("WT_APP".into(), app.id.label().unwrap_or("").to_string()),
+        (
+            "WT_APP_DIR".into(),
+            up::app_root(app, env).display().to_string(),
+        ),
+    ];
+    if let Some(branch) = branch {
+        vars.push(("WT_BRANCH".into(), branch.to_string()));
+    }
+    if let Some(port) = state.app_port {
+        vars.push(("WT_APP_PORT".into(), port.to_string()));
+    }
+    // Like `up`, only the services the app still configures.
+    for (name, port) in &state.ports {
+        if let Some(kind) = Kind::from_name(name)
+            && app.services.iter().any(|svc| svc.kind == kind)
+        {
+            vars.push((kind.port_env_var(), port.to_string()));
+        }
+    }
+    // State order keeps each service's primary copy first, as `up` saved it.
+    let mut by_kind: Vec<(Kind, Vec<&DatabaseCopy>)> = Vec::new();
+    for copy in &state.databases {
+        let Some(kind) = Kind::from_name(&copy.service) else {
+            continue;
+        };
+        match by_kind.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, copies)) => copies.push(copy),
+            None => by_kind.push((kind, vec![copy])),
+        }
+    }
+    for (kind, copies) in by_kind {
+        let upper = kind.name().to_uppercase();
+        vars.push((format!("WT_{upper}_DATABASE"), copies[0].target.clone()));
+        let pairs: Vec<String> = copies
+            .iter()
+            .map(|c| format!("{}={}", c.source_db, c.target))
+            .collect();
+        vars.push((format!("WT_{upper}_DATABASES"), pairs.join(",")));
+    }
+    for (id, port) in web_ports {
+        vars.push((up::app_port_var(id), port.to_string()));
+    }
+    vars
 }
 
 /// Whether any copy has derived patterns, the one thing the other worktrees'
@@ -526,6 +667,314 @@ mod tests {
             "#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn before_down_hooks_see_what_the_state_recorded() {
+        use std::collections::BTreeMap;
+        let cfg = two_apps();
+        let b = &cfg.extras[0];
+        let mut env = Env::new(&cfg, "feat-x");
+        env.path = "/w/feat-x".into();
+        let env = env.with_app(&b.id);
+        let state = AppState {
+            app_port: Some(3002),
+            ports: [("postgres".to_string(), 5432)].into(),
+            databases: vec![
+                DatabaseCopy {
+                    source_db: "b_one".into(),
+                    ..copy("wt_myapp_feat_x__b__b_one")
+                },
+                DatabaseCopy {
+                    source_db: "b_two".into(),
+                    ..copy("wt_myapp_feat_x__b__b_two")
+                },
+            ],
+        };
+        let ports = vec![(AppId::Default, 3001), (b.id.clone(), 3002)];
+        let vars: BTreeMap<String, String> =
+            hook_env(Path::new("/main"), b, &env, &state, Some("feat/x"), &ports)
+                .into_iter()
+                .collect();
+        assert_eq!(vars["WT_SLUG"], "feat-x");
+        assert_eq!(vars["WT_BRANCH"], "feat/x");
+        assert_eq!(vars["WT_PATH"], "/w/feat-x");
+        assert_eq!(vars["WT_MAIN_ROOT"], "/main");
+        assert_eq!(vars["WT_APP"], "b");
+        assert_eq!(vars["WT_APP_DIR"], "/w/feat-x/b");
+        assert_eq!(vars["WT_APP_PORT"], "3002");
+        assert_eq!(vars["WT_POSTGRES_PORT"], "5432");
+        assert_eq!(vars["WT_POSTGRES_DATABASE"], "wt_myapp_feat_x__b__b_one");
+        assert_eq!(
+            vars["WT_POSTGRES_DATABASES"],
+            "b_one=wt_myapp_feat_x__b__b_one,b_two=wt_myapp_feat_x__b__b_two"
+        );
+        assert_eq!(vars["WT_APP_PORT_DEFAULT"], "3001");
+        assert_eq!(vars["WT_APP_PORT_B"], "3002");
+
+        // What the state does not have is not set.
+        let vars: BTreeMap<String, String> = hook_env(
+            Path::new("/main"),
+            &cfg.default,
+            &env.clone().with_app(&AppId::Default),
+            &AppState::default(),
+            None,
+            &[],
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(vars["WT_APP"], "");
+        assert_eq!(vars["WT_APP_DIR"], "/w/feat-x");
+        for key in [
+            "WT_BRANCH",
+            "WT_APP_PORT",
+            "WT_POSTGRES_PORT",
+            "WT_POSTGRES_DATABASE",
+        ] {
+            assert!(!vars.contains_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn before_down_runs_for_the_default_app_and_the_extras_the_state_lists() {
+        let cfg = Config::from_toml(
+            r#"
+            [hooks]
+            before_down = [["a"]]
+            [apps.b]
+            dir = "b"
+            [apps.b.hooks]
+            before_down = [["b"]]
+            [apps.c]
+            dir = "c"
+            [apps.c.hooks]
+            before_down = [["c"]]
+            [apps.d]
+            dir = "d"
+            "#,
+        )
+        .unwrap();
+        let mut state = up_default();
+        for name in ["d", "c"] {
+            state
+                .raw_apps_mut()
+                .insert(name.into(), AppState::default());
+        }
+        let names: Vec<String> = hooked_apps(&cfg, &state)
+            .iter()
+            .map(|a| a.id.to_string())
+            .collect();
+        // Config order, as up runs them; b was never brought up, d has none.
+        assert_eq!(names, ["default", "c"]);
+    }
+
+    #[test]
+    fn a_failing_before_down_stops_unless_forced_and_a_missing_checkout_skips() {
+        let root = std::env::temp_dir().join(format!("wt-before-down-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = Config::from_toml(
+            r#"
+            [hooks]
+            before_down = [["sh", "-c", "echo \"$WT_SLUG\" >> ran"], ["false"], ["touch", "after"]]
+            "#,
+        )
+        .unwrap();
+        let mut env = Env::new(&cfg, "feat-x");
+        env.path = root.clone();
+        let state = up_default();
+        let run = |force| before_down(Path::new("/main"), &cfg, &env, &state, None, force);
+
+        let e = format!("{:#}", run(false).unwrap_err());
+        assert!(e.contains("nothing was removed"), "{e}");
+        assert!(e.contains("hooks.before_down[1] failed: false"), "{e}");
+        assert!(!root.join("after").exists());
+        assert!(run(true).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(root.join("ran")).unwrap(),
+            "feat-x\nfeat-x\n"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(run(false).is_ok());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn under_force_a_failing_app_skips_its_later_hooks_and_every_other_app_runs_with_its_own_env() {
+        let root = std::env::temp_dir().join(format!("wt-before-down-apps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        let cfg = Config::from_toml(
+            r#"
+            [hooks]
+            before_down = [["sh", "-c", "env > \"$WT_PATH/env-default\"; false"], ["touch", "default-after"]]
+            [apps.b]
+            dir = "b"
+            [apps.b.services.postgres]
+            source = "b-pg-1"
+            mode = "database"
+            databases = ["b_one"]
+            env = { U = "x/{database}" }
+            [apps.b.hooks]
+            before_down = [["sh", "-c", "env > \"$WT_PATH/env-b\""]]
+            "#,
+        )
+        .unwrap();
+        let mut env = Env::new(&cfg, "feat-x");
+        env.path = root.clone();
+        let mut state = State::default();
+        state.default.app_port = Some(3001);
+        state.raw_apps_mut().insert(
+            "b".into(),
+            AppState {
+                app_port: Some(3002),
+                ports: [("postgres".to_string(), 5432)].into(),
+                databases: vec![DatabaseCopy {
+                    source_db: "b_one".into(),
+                    ..copy("wt_myapp_feat_x__b__b_one")
+                }],
+            },
+        );
+        before_down(Path::new("/main"), &cfg, &env, &state, None, true).unwrap();
+
+        assert!(root.join("env-default").is_file());
+        assert!(!root.join("b/default-after").exists() && !root.join("default-after").exists());
+        let b = std::fs::read_to_string(root.join("env-b")).unwrap();
+        for line in [
+            "WT_APP=b",
+            "WT_APP_PORT=3002",
+            "WT_POSTGRES_PORT=5432",
+            "WT_POSTGRES_DATABASES=b_one=wt_myapp_feat_x__b__b_one",
+            "WT_APP_PORT_DEFAULT=3001",
+            "WT_APP_PORT_B=3002",
+        ] {
+            assert!(b.lines().any(|l| l == line), "{line} missing:\n{b}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_missing_before_down_dir_does_not_point_at_wt_up() {
+        let root = std::env::temp_dir().join(format!("wt-before-down-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg =
+            Config::from_toml("[hooks]\nbefore_down = [{ run = [\"true\"], dir = \"nope\" }]")
+                .unwrap();
+        let mut env = Env::new(&cfg, "feat-x");
+        env.path = root.clone();
+        let e = format!(
+            "{:#}",
+            before_down(Path::new("/main"), &cfg, &env, &up_default(), None, false).unwrap_err()
+        );
+        assert!(e.contains("hooks.before_down[0] runs in"), "{e}");
+        assert!(e.contains("fix /main/.wt.toml or the checkout"), "{e}");
+        assert!(
+            !e.contains("wt up") && !e.contains("worktree is kept"),
+            "{e}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A state where `up` brought up the default app.
+    fn up_default() -> State {
+        let mut state = State::default();
+        state.default.app_port = Some(3001);
+        state
+    }
+
+    fn scratch_root(name: &str) -> std::path::PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("wt-before-down-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        root
+    }
+
+    #[test]
+    fn the_default_app_runs_its_hooks_only_when_up_brought_it_up() {
+        let root = scratch_root("extra-only");
+        let cfg = Config::from_toml(
+            r#"
+            [hooks]
+            before_down = [["sh", "-c", "touch \"$WT_PATH/default-ran\""]]
+            [apps.b]
+            dir = "b"
+            [apps.b.hooks]
+            before_down = [["false"]]
+            "#,
+        )
+        .unwrap();
+        let mut env = Env::new(&cfg, "feat-x");
+        env.path = root.clone();
+        // `wt up --app b` alone: the default app's entry stays empty.
+        let mut state = State::default();
+        state.raw_apps_mut().insert(
+            "b".into(),
+            AppState {
+                app_port: Some(3002),
+                ..Default::default()
+            },
+        );
+        let e = format!(
+            "{:#}",
+            before_down(Path::new("/main"), &cfg, &env, &state, None, false).unwrap_err()
+        );
+        assert!(e.contains("apps.b.hooks.before_down[0] failed"), "{e}");
+        assert!(!root.join("default-ran").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_one_app_worktree_runs_its_hooks_even_with_an_empty_state_entry() {
+        // port_env = "" and no services: `up` saved nothing for the default app.
+        let cfg =
+            Config::from_toml("[app]\nport_env = \"\"\n[hooks]\nbefore_down = [[\"a\"]]").unwrap();
+        let names: Vec<String> = hooked_apps(&cfg, &State::default())
+            .iter()
+            .map(|a| a.id.to_string())
+            .collect();
+        assert_eq!(names, ["default"]);
+    }
+
+    #[test]
+    fn a_config_without_before_down_runs_nothing() {
+        let root = scratch_root("none");
+        let cfg = Config::from_toml("[hooks]\nsetup = [[\"false\"]]").unwrap();
+        let mut env = Env::new(&cfg, "feat-x");
+        env.path = root.clone();
+        let ran = before_down(Path::new("/main"), &cfg, &env, &up_default(), None, false).unwrap();
+        assert!(!ran);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn hooks_get_the_ports_of_configured_services_only() {
+        let cfg = two_apps();
+        let b = &cfg.extras[0];
+        let env = Env::new(&cfg, "feat-x");
+        let state = AppState {
+            // redis left b's config after up saved its port.
+            ports: [("postgres".to_string(), 5432), ("redis".to_string(), 6380)].into(),
+            ..Default::default()
+        };
+        let vars: Vec<String> = hook_env(Path::new("/main"), b, &env, &state, None, &[])
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert!(vars.contains(&"WT_POSTGRES_PORT".to_string()), "{vars:?}");
+        assert!(!vars.contains(&"WT_REDIS_PORT".to_string()), "{vars:?}");
+    }
+
+    #[test]
+    fn the_checkout_is_checked_again_only_when_a_hook_ran_and_it_is_going_away() {
+        // hooks_ran, has_checkout, keep_checkout, force
+        assert!(recheck_dirty(true, true, false, false));
+        assert!(!recheck_dirty(false, true, false, false));
+        assert!(!recheck_dirty(true, false, false, false));
+        assert!(!recheck_dirty(true, true, true, false));
+        assert!(!recheck_dirty(true, true, false, true));
     }
 
     #[test]
